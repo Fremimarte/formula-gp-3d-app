@@ -1,0 +1,8 @@
+{
+  "appId": "com.fremimarte.formulagp",
+  "appName": "Formula GP",
+  "webDir": "dist",
+  "server": {
+    "androidScheme": "https"
+  }
+}
