@@ -1,0 +1,8 @@
+{
+  "name": "Formula GP",
+  "description": "3D low-poly Formula 1 racing game optimized for mobile landscape play with customizable teams, three camera views, three steering modes, and an Albert Park-inspired circuit.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
