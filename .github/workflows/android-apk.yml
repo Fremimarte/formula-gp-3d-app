@@ -52,13 +52,66 @@ jobs:
           fi
           npx cap sync android
 
-      - name: Set landscape orientation & app name
+      - name: Force landscape & fullscreen config
         run: |
-          MANIFEST="android/app/src/main/AndroidManifest.xml"
-          if [ -f "$MANIFEST" ]; then
-            sed -i 's/android:screenOrientation="[^"]*"//g' "$MANIFEST"
-            sed -i 's/<activity /<activity android:screenOrientation="sensorLandscape" /g' "$MANIFEST"
-          fi
+          python3 - <<'EOF'
+          import pathlib, re
+
+          manifest = pathlib.Path("android/app/src/main/AndroidManifest.xml")
+          if manifest.exists():
+              xml = manifest.read_text(encoding="utf-8")
+              xml = re.sub(r'\s*android:screenOrientation="[^"]*"', '', xml)
+              xml = re.sub(
+                  r'(<activity\b[^>]*?android:name="[^"]*MainActivity[^"]*")',
+                  r'\1 android:screenOrientation="sensorLandscape" android:configChanges="orientation|keyboardHidden|screenSize|screenLayout|uiMode"',
+                  xml,
+                  count=1,
+              )
+              manifest.write_text(xml, encoding="utf-8")
+          EOF
+
+      - name: Enable immersive fullscreen in MainActivity
+        run: |
+          python3 - <<'EOF'
+          import pathlib
+
+          java_files = list(pathlib.Path("android/app/src/main/java").rglob("MainActivity.java"))
+          snippet = """
+          private void hideSystemBars() {
+              android.view.WindowInsetsController controller = getWindow().getInsetsController();
+              if (controller != null) {
+                  controller.hide(
+                      android.view.WindowInsets.Type.statusBars()
+                      | android.view.WindowInsets.Type.navigationBars()
+                  );
+                  controller.setSystemBarsBehavior(
+                      android.view.WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                  );
+              }
+          }
+
+          @Override
+          public void onResume() {
+              super.onResume();
+              hideSystemBars();
+          }
+
+          @Override
+          public void onWindowFocusChanged(boolean hasFocus) {
+              super.onWindowFocusChanged(hasFocus);
+              if (hasFocus) {
+                  hideSystemBars();
+              }
+          }
+          """
+
+          for f in java_files:
+              src = f.read_text(encoding="utf-8")
+              if "hideSystemBars()" not in src and "}" in src:
+                  idx = src.rfind("}")
+                  src = src[:idx] + snippet + "\n}\n"
+                  f.write_text(src, encoding="utf-8")
+          EOF
 
       - name: Build debug APK
         working-directory: android
