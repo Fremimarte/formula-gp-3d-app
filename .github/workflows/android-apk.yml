@@ -55,19 +55,21 @@ jobs:
       - name: Force landscape & fullscreen config
         run: |
           python3 - <<'EOF'
-          import pathlib, re
+          import pathlib, xml.etree.ElementTree as ET
 
           manifest = pathlib.Path("android/app/src/main/AndroidManifest.xml")
           if manifest.exists():
-              xml = manifest.read_text(encoding="utf-8")
-              xml = re.sub(r'\s*android:screenOrientation="[^"]*"', '', xml)
-              xml = re.sub(
-                  r'(<activity\b[^>]*?android:name="[^"]*MainActivity[^"]*")',
-                  r'\1 android:screenOrientation="sensorLandscape" android:configChanges="orientation|keyboardHidden|screenSize|screenLayout|uiMode"',
-                  xml,
-                  count=1,
-              )
-              manifest.write_text(xml, encoding="utf-8")
+              ANDROID_NS = "http://schemas.android.com/apk/res/android"
+              ET.register_namespace("android", ANDROID_NS)
+              tree = ET.parse(manifest)
+              root = tree.getroot()
+
+              for act in root.findall(".//activity"):
+                  name = act.attrib.get(f"{{{ANDROID_NS}}}name", "")
+                  if "MainActivity" in name or act.find(".//action[@android:name='android.intent.action.MAIN']", {"android": ANDROID_NS}) is not None:
+                      act.set(f"{{{ANDROID_NS}}}screenOrientation", "sensorLandscape")
+
+              tree.write(manifest, encoding="utf-8", xml_declaration=True)
           EOF
 
       - name: Enable immersive fullscreen in MainActivity
