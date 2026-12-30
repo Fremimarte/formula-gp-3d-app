@@ -1,5 +1,5 @@
 import { ArrowLeft, CalendarRange, Check, Play, RotateCcw, Trophy } from 'lucide-react';
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { CIRCUIT_COUNTRY_CODE } from '../../data/countries';
 import { getAvailableRdCount } from '../../data/rdUpgrades';
 import {
@@ -20,6 +20,7 @@ import {
 } from '../../types/game';
 import { CountryFlag } from '../CountryFlag';
 import { CircuitOutlineSvg } from './CircuitOutlineSvg';
+import { CircuitPreviewWindow } from './CircuitPreviewWindow';
 import { RdDevelopmentPanel } from './RdDevelopmentPanel';
 
 const LAP_OPTIONS: LapCount[] = [1, 3, 5, 10, 15, 20, 25];
@@ -32,6 +33,7 @@ interface ChampionshipScreenProps {
   language?: LanguageCode;
   t: TranslationDict;
   onBack: () => void;
+  isLaunching?: boolean;
   onChangeFormat: (format: ChampionshipFormat) => void;
   onToggleTrack: (circuitId: CircuitId) => void;
   onFillOfficialTracks: () => void;
@@ -42,6 +44,7 @@ interface ChampionshipScreenProps {
   onRunNextRace: () => void;
   onInstallRdPackage: (packageId: string) => void;
   onDismissRdPackage: (packageId: string) => void;
+  onPrefetchTrack?: (circuitId: CircuitId) => void;
 }
 
 export function ChampionshipScreen({
@@ -51,6 +54,7 @@ export function ChampionshipScreen({
   selectedDriverIndex,
   t,
   onBack,
+  isLaunching = false,
   onChangeFormat,
   onToggleTrack,
   onFillOfficialTracks,
@@ -61,6 +65,7 @@ export function ChampionshipScreen({
   onRunNextRace,
   onInstallRdPackage,
   onDismissRdPackage,
+  onPrefetchTrack,
 }: ChampionshipScreenProps) {
   const [subTab, setSubTab] = useState<'calendar' | 'rd' | 'drivers' | 'teams'>('calendar');
   const activeTeam = teams[selectedTeamIndex] || teams[0];
@@ -79,6 +84,19 @@ export function ChampionshipScreen({
     calendar[Math.min(championship.currentRound, Math.max(0, calendar.length - 1))] ||
     'melbourne';
   const nextCircuitInfo = t.circuits[nextCircuitId];
+  const [previewCircuitId, setPreviewCircuitId] = useState<CircuitId>(nextCircuitId);
+
+  useEffect(() => {
+    setPreviewCircuitId(nextCircuitId);
+  }, [nextCircuitId]);
+
+  const previewCircuitInfo = t.circuits[previewCircuitId] || nextCircuitInfo;
+
+  useEffect(() => {
+    if (!isCompleted && nextCircuitId) {
+      onPrefetchTrack?.(nextCircuitId);
+    }
+  }, [isCompleted, nextCircuitId, onPrefetchTrack]);
 
   const driverLeaderboard = useMemo(
     () => buildDriverLeaderboard(teams, championship.driverPoints, activeDriver.id),
@@ -137,12 +155,14 @@ export function ChampionshipScreen({
           )}
           <button
             type="button"
-            disabled={championship.started ? isCompleted : !canStart}
+            disabled={isLaunching || (championship.started ? isCompleted : !canStart)}
             onClick={championship.started ? onRunNextRace : onStartChampionship}
             className={`flex items-center gap-1.5 px-4 py-1.5 rounded-lg font-display text-xs sm:text-sm font-bold italic tracking-wider transition-all ${
-              (championship.started ? !isCompleted : canStart)
+              !isLaunching && (championship.started ? !isCompleted : canStart)
                 ? 'bg-gradient-to-r from-[#ff4500] to-[#ff6a00] hover:brightness-110 text-white shadow-lg'
-                : 'bg-white/10 text-white/35 cursor-not-allowed'
+                : isLaunching
+                  ? 'bg-gradient-to-r from-[#ff4500] to-[#ff6a00] opacity-60 text-white cursor-wait'
+                  : 'bg-white/10 text-white/35 cursor-not-allowed'
             }`}
           >
             <Play className="w-3.5 h-3.5 fill-current" />
@@ -343,24 +363,46 @@ export function ChampionshipScreen({
               </div>
 
               {!isCompleted ? (
-                <div className="p-2.5 sm:p-3 rounded-xl bg-[#152032] border border-white/12 flex items-center gap-3 shrink-0">
-                  <CircuitOutlineSvg
-                    circuitId={nextCircuitId}
-                    className="w-14 h-14 sm:w-16 sm:h-16 shrink-0"
-                  />
-                  <div className="flex-1 min-w-0">
-                    <div className="text-[10px] font-display font-bold uppercase tracking-wider text-red-400">
-                      {t.nextGpLabel} · {String(championship.currentRound + 1).padStart(2, '0')}
+                <>
+                  <div className="p-2.5 sm:p-3 rounded-xl bg-[#152032] border border-white/12 flex items-center gap-3 shrink-0">
+                    <CircuitOutlineSvg
+                      circuitId={nextCircuitId}
+                      className="w-14 h-14 sm:w-16 sm:h-16 shrink-0"
+                    />
+                    <div className="flex-1 min-w-0">
+                      <div className="text-[10px] font-display font-bold uppercase tracking-wider text-red-400">
+                        {t.nextGpLabel} · {String(championship.currentRound + 1).padStart(2, '0')}
+                      </div>
+                      <div className="flex items-center gap-1.5 font-display text-xs sm:text-sm font-bold text-white">
+                        <CountryFlag code={CIRCUIT_COUNTRY_CODE[nextCircuitId]} size="xs" />
+                        <span className="truncate">
+                          {nextCircuitInfo.country} · {nextCircuitInfo.name}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-white/65 truncate">{nextCircuitInfo.stats}</div>
                     </div>
-                    <div className="flex items-center gap-1.5 font-display text-xs sm:text-sm font-bold text-white">
-                      <CountryFlag code={CIRCUIT_COUNTRY_CODE[nextCircuitId]} size="xs" />
-                      <span className="truncate">
-                        {nextCircuitInfo.country} · {nextCircuitInfo.name}
-                      </span>
-                    </div>
-                    <div className="text-[11px] text-white/65 truncate">{nextCircuitInfo.stats}</div>
                   </div>
-                </div>
+                  <div className="p-2 sm:p-2.5 rounded-xl bg-[#152032] border border-white/12 shrink-0 flex flex-col gap-1.5">
+                    <CircuitPreviewWindow
+                      circuitId={previewCircuitId}
+                      alt={previewCircuitInfo.name}
+                      className="w-full"
+                    />
+                    {previewCircuitId !== nextCircuitId && (
+                      <div className="flex items-center justify-between gap-2 px-0.5 text-[11px] text-white/75">
+                        <div className="flex items-center gap-1.5 min-w-0 font-display font-bold truncate">
+                          <CountryFlag code={CIRCUIT_COUNTRY_CODE[previewCircuitId]} size="xs" />
+                          <span className="truncate">
+                            {previewCircuitInfo.country} · {previewCircuitInfo.name}
+                          </span>
+                        </div>
+                        <span className="text-[10px] text-white/55 truncate shrink-0">
+                          {previewCircuitInfo.stats}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                </>
               ) : (
                 <div className="p-3 rounded-xl bg-emerald-950/60 border border-emerald-400/40 flex items-center gap-3 shrink-0">
                   <Trophy className="w-5 h-5 text-amber-400 shrink-0" />
@@ -418,15 +460,20 @@ export function ChampionshipScreen({
                       const res = championship.results[idx];
                       const isNext = idx === championship.currentRound && !isCompleted;
                       const info = t.circuits[cid];
+                      const isPreviewed = previewCircuitId === cid;
                       return (
-                        <div
+                        <button
                           key={`${cid}-${idx}`}
-                          className={`flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-lg border text-xs ${
-                            isNext
-                              ? 'bg-red-600/20 border-red-500/60 text-white'
-                              : res
-                                ? 'bg-[#1a263b] border-white/12 text-white/90'
-                                : 'bg-[#101827] border-white/8 text-white/65'
+                          type="button"
+                          onClick={() => setPreviewCircuitId(cid)}
+                          className={`flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-lg border text-left text-xs transition-colors cursor-pointer ${
+                            isPreviewed
+                              ? 'bg-red-600/25 border-red-400 text-white'
+                              : isNext
+                                ? 'bg-red-600/20 border-red-500/60 text-white hover:bg-red-600/30'
+                                : res
+                                  ? 'bg-[#1a263b] border-white/12 text-white/90 hover:bg-white/10'
+                                  : 'bg-[#101827] border-white/8 text-white/65 hover:bg-white/10'
                           }`}
                         >
                           <div className="flex items-center gap-1.5 min-w-0">
@@ -452,7 +499,7 @@ export function ChampionshipScreen({
                           ) : (
                             <Check className="w-3 h-3 text-transparent shrink-0" />
                           )}
-                        </div>
+                        </button>
                       );
                     })}
                   </div>

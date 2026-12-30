@@ -17,7 +17,14 @@ import {
 } from 'lucide-react';
 import { ChangeEvent, useRef, useState } from 'react';
 import { getCountryName } from '../../data/countries';
-import { computeTotalProfileStats, processProfileAvatarFile } from '../../data/profile';
+import {
+  computeTotalProfileStats,
+  DEFAULT_HELMET_COLOR,
+  getPlayerFullName,
+  HELMET_COLOR_PRESETS,
+  PlayerProfileUpdatePartial,
+  processProfileAvatarFile,
+} from '../../data/profile';
 import { TranslationDict } from '../../i18n/translations';
 import { LanguageCode, PlayerProfile, ProfileStatsScope } from '../../types/game';
 import { CountryFlag } from '../CountryFlag';
@@ -29,11 +36,7 @@ interface ProfileScreenProps {
   language: LanguageCode;
   t: TranslationDict;
   onBack: () => void;
-  onUpdateProfile: (partial: {
-    name?: string;
-    flagCode?: string;
-    avatarDataUrl?: string | null;
-  }) => void;
+  onUpdateProfile: (partial: PlayerProfileUpdatePartial) => void;
   onClearStats: (scope: ProfileStatsScope) => void;
 }
 
@@ -51,7 +54,8 @@ export function ProfileScreen({
   const [confirmClearOpen, setConfirmClearOpen] = useState(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
 
-  const displayName = profile.name.trim() || t.profileDefaultName;
+  const displayName = getPlayerFullName(profile) || t.profileDefaultName;
+  const activeHelmetColor = (profile.helmetColor || DEFAULT_HELMET_COLOR).toUpperCase();
   const countryName = getCountryName(profile.flagCode, language);
 
   const handleAvatarSelected = async (event: ChangeEvent<HTMLInputElement>) => {
@@ -223,16 +227,19 @@ export function ProfileScreen({
       {/* Scrollable Landscape-Friendly Workspace */}
       <div className="flex-1 min-h-0 overflow-y-auto modal-scroll pt-3 pb-5 px-2.5 sm:pt-4 sm:pb-6 sm:px-5 flex flex-col items-center justify-start">
         <div className="w-full max-w-5xl my-auto shrink-0 flex flex-col gap-3 sm:gap-4">
-          {/* Identity Card: Avatar + Gallery Picker + Editable Name + Flag Selector */}
+          {/* Unified Pilot Identity Card: 512x512 Photo, Name, Last Name, 3-Letter Code, Number, Flag & Helmet Color */}
           <div className="p-3.5 sm:p-5 rounded-xl bg-[#152032] border border-white/12 shadow-xl flex flex-col gap-3.5">
-            <div className="grid grid-cols-1 md:grid-cols-[auto_1fr_1fr] gap-3.5 sm:gap-4 items-center">
+            <div className="flex flex-col lg:flex-row lg:items-center gap-3.5 sm:gap-4">
               {/* Avatar Preview & Gallery Actions */}
-              <div className="flex items-center gap-3 min-w-0">
+              <div className="flex items-center gap-3 min-w-0 lg:w-[270px] shrink-0">
                 <button
                   type="button"
                   onClick={() => fileInputRef.current?.click()}
                   title={t.avatarUploadBtn}
-                  className="relative w-14 h-14 sm:w-16 sm:h-16 rounded-full bg-gradient-to-br from-[#dc2626] to-[#991b1b] border-2 border-white/25 hover:border-white/55 flex items-center justify-center shrink-0 shadow-lg overflow-hidden transition-colors group"
+                  className="relative w-14 h-14 sm:w-16 sm:h-16 rounded-full border-2 border-white/25 hover:border-white/55 flex items-center justify-center shrink-0 shadow-lg overflow-hidden transition-colors group"
+                  style={{
+                    backgroundColor: profile.avatarDataUrl ? '#0c1320' : activeHelmetColor,
+                  }}
                 >
                   {profile.avatarDataUrl ? (
                     <img
@@ -241,7 +248,7 @@ export function ProfileScreen({
                       className="w-full h-full object-cover"
                     />
                   ) : (
-                    <HelmetIcon className="w-8 h-8 sm:w-9 sm:h-9 text-white" />
+                    <HelmetIcon className="w-8 h-8 sm:w-9 sm:h-9 text-white drop-shadow" />
                   )}
                   <span className="absolute inset-0 bg-black/45 opacity-0 group-hover:opacity-100 flex items-center justify-center transition-opacity">
                     <Camera className="w-5 h-5 text-white" />
@@ -257,11 +264,16 @@ export function ProfileScreen({
                 />
 
                 <div className="flex flex-col gap-1.5 min-w-0">
-                  <div className="flex items-center gap-1.5 md:hidden">
+                  <div className="flex items-center gap-1.5 min-w-0">
                     <CountryFlag code={profile.flagCode} size="sm" />
                     <span className="font-display text-sm font-bold tracking-wider text-white truncate">
                       {displayName}
                     </span>
+                    {profile.code && (
+                      <span className="px-1.5 py-0.5 rounded bg-white/10 font-display text-[10px] font-bold tracking-widest text-white/85 shrink-0">
+                        {profile.code}
+                      </span>
+                    )}
                   </div>
 
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -300,42 +312,166 @@ export function ProfileScreen({
                 </div>
               </div>
 
-              {/* Name / Nickname Field */}
-              <label className="flex flex-col gap-1 min-w-0">
-                <span className="text-[10px] sm:text-[11px] font-display font-bold uppercase tracking-wider text-white/65">
-                  {t.playerNameLabel}
-                </span>
-                <input
-                  type="text"
-                  maxLength={24}
-                  value={profile.name}
-                  onChange={(e) => onUpdateProfile({ name: e.target.value })}
-                  placeholder={t.playerNamePlaceholder}
-                  className="w-full px-3 py-2 rounded-lg bg-[#0c1320] border border-white/15 focus:border-red-500 focus:outline-none font-display text-sm font-bold tracking-wide text-white placeholder:text-white/35 transition-colors"
-                />
-              </label>
-
-              {/* Country Flag Selector */}
-              <div className="flex flex-col gap-1 min-w-0">
-                <span className="text-[10px] sm:text-[11px] font-display font-bold uppercase tracking-wider text-white/65">
-                  {t.playerFlagLabel}
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setShowFlagPicker(true)}
-                  className="w-full flex items-center justify-between gap-2.5 px-3 py-2 rounded-lg bg-[#0c1320] hover:bg-[#101a2c] border border-white/15 hover:border-white/30 text-left transition-colors"
-                >
-                  <span className="flex items-center gap-2.5 min-w-0">
-                    <CountryFlag code={profile.flagCode} size="sm" />
-                    <span className="text-sm font-semibold text-white truncate">
-                      {countryName}
-                    </span>
-                    <span className="font-display text-[10px] font-bold text-white/45 shrink-0">
-                      {profile.flagCode}
-                    </span>
+              {/* Unified Identity Inputs */}
+              <div className="flex-1 min-w-0 grid grid-cols-2 sm:grid-cols-4 gap-2.5 sm:gap-3">
+                {/* First Name */}
+                <label className="flex flex-col gap-1 min-w-0">
+                  <span className="text-[10px] sm:text-[11px] font-display font-bold uppercase tracking-wider text-white/65 truncate">
+                    {t.driverFirstNameLabel}
                   </span>
-                  <ChevronDown className="w-4 h-4 text-white/60 shrink-0" />
-                </button>
+                  <input
+                    type="text"
+                    maxLength={16}
+                    value={profile.firstName}
+                    onChange={(e) => onUpdateProfile({ firstName: e.target.value })}
+                    placeholder="Alex"
+                    className="w-full px-3 py-2 rounded-lg bg-[#0c1320] border border-white/15 focus:border-red-500 focus:outline-none font-display text-sm font-bold tracking-wide text-white placeholder:text-white/35 transition-colors"
+                  />
+                </label>
+
+                {/* Last Name */}
+                <label className="flex flex-col gap-1 min-w-0">
+                  <span className="text-[10px] sm:text-[11px] font-display font-bold uppercase tracking-wider text-white/65 truncate">
+                    {t.driverLastNameLabel}
+                  </span>
+                  <input
+                    type="text"
+                    maxLength={16}
+                    value={profile.lastName}
+                    onChange={(e) => onUpdateProfile({ lastName: e.target.value })}
+                    placeholder="Rivera"
+                    className="w-full px-3 py-2 rounded-lg bg-[#0c1320] border border-white/15 focus:border-red-500 focus:outline-none font-display text-sm font-bold tracking-wide text-white placeholder:text-white/35 transition-colors"
+                  />
+                </label>
+
+                {/* 3-Letter Code */}
+                <label className="flex flex-col gap-1 min-w-0">
+                  <span className="text-[10px] sm:text-[11px] font-display font-bold uppercase tracking-wider text-white/65 truncate">
+                    {t.driverCodeLabel}
+                  </span>
+                  <input
+                    type="text"
+                    maxLength={3}
+                    value={profile.code}
+                    onChange={(e) => {
+                      const cleaned = e.target.value
+                        .replace(/[^a-zA-Z]/g, '')
+                        .toUpperCase()
+                        .slice(0, 3);
+                      onUpdateProfile({ code: cleaned });
+                    }}
+                    placeholder="RIV"
+                    className="w-full px-3 py-2 rounded-lg bg-[#0c1320] border border-white/15 focus:border-red-500 focus:outline-none font-display text-sm font-bold uppercase tracking-widest text-white placeholder:text-white/35 transition-colors"
+                  />
+                </label>
+
+                {/* Racing Number (1-99) */}
+                <div className="flex flex-col gap-1 min-w-0">
+                  <span className="text-[10px] sm:text-[11px] font-display font-bold uppercase tracking-wider text-white/65 truncate">
+                    {t.driverNumberLabel}
+                  </span>
+                  <div className="flex items-center gap-1">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateProfile({ number: Math.max(1, profile.number - 1) })
+                      }
+                      className="w-8 h-[38px] rounded-lg bg-[#0c1320] hover:bg-white/10 border border-white/15 font-display font-bold text-sm text-white shrink-0 transition-colors"
+                    >
+                      -
+                    </button>
+                    <input
+                      type="number"
+                      min={1}
+                      max={99}
+                      value={profile.number}
+                      onChange={(e) => {
+                        const parsed = Number(e.target.value);
+                        if (!Number.isFinite(parsed)) return;
+                        onUpdateProfile({
+                          number: Math.max(1, Math.min(99, Math.round(parsed))),
+                        });
+                      }}
+                      className="w-full min-w-0 px-1 py-2 rounded-lg bg-[#0c1320] border border-white/15 text-center font-display text-sm font-bold tabular-nums text-white focus:border-red-500 focus:outline-none transition-colors"
+                    />
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onUpdateProfile({ number: Math.min(99, profile.number + 1) })
+                      }
+                      className="w-8 h-[38px] rounded-lg bg-[#0c1320] hover:bg-white/10 border border-white/15 font-display font-bold text-sm text-white shrink-0 transition-colors"
+                    >
+                      +
+                    </button>
+                  </div>
+                </div>
+
+                {/* Country Flag Selector */}
+                <div className="flex flex-col gap-1 min-w-0 col-span-2">
+                  <span className="text-[10px] sm:text-[11px] font-display font-bold uppercase tracking-wider text-white/65 truncate">
+                    {t.playerFlagLabel}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setShowFlagPicker(true)}
+                    className="w-full flex items-center justify-between gap-2.5 px-3 py-2 rounded-lg bg-[#0c1320] hover:bg-[#101a2c] border border-white/15 hover:border-white/30 text-left transition-colors"
+                  >
+                    <span className="flex items-center gap-2.5 min-w-0">
+                      <CountryFlag code={profile.flagCode} size="sm" />
+                      <span className="text-sm font-semibold text-white truncate">
+                        {countryName}
+                      </span>
+                      <span className="font-display text-[10px] font-bold text-white/45 shrink-0">
+                        {profile.flagCode}
+                      </span>
+                    </span>
+                    <ChevronDown className="w-4 h-4 text-white/60 shrink-0" />
+                  </button>
+                </div>
+
+                {/* Helmet Color Swatches + Custom Color */}
+                <div className="flex flex-col gap-1 min-w-0 col-span-2">
+                  <span className="text-[10px] sm:text-[11px] font-display font-bold uppercase tracking-wider text-white/65 truncate">
+                    {t.helmetColorLabel}
+                  </span>
+                  <div className="flex items-center gap-1.5 flex-wrap px-2.5 py-1.5 rounded-lg bg-[#0c1320] border border-white/15 min-h-[38px]">
+                    {HELMET_COLOR_PRESETS.map((hex) => {
+                      const selected = activeHelmetColor === hex;
+                      return (
+                        <button
+                          key={hex}
+                          type="button"
+                          onClick={() => onUpdateProfile({ helmetColor: hex })}
+                          aria-label={hex}
+                          className={`w-6 h-6 rounded-full border transition-transform ${
+                            selected
+                              ? 'border-white ring-2 ring-white/50 scale-110'
+                              : 'border-white/25 hover:scale-105'
+                          }`}
+                          style={{ backgroundColor: hex }}
+                        />
+                      );
+                    })}
+                    <label
+                      title={t.helmetColorLabel}
+                      className="w-6 h-6 rounded-full border border-white/30 flex items-center justify-center cursor-pointer ml-auto"
+                      style={{ backgroundColor: activeHelmetColor }}
+                    >
+                      <HelmetIcon className="w-3.5 h-3.5 text-white drop-shadow" />
+                      <input
+                        type="color"
+                        value={activeHelmetColor}
+                        onChange={(e) =>
+                          onUpdateProfile({
+                            helmetColor: e.target.value.toUpperCase(),
+                          })
+                        }
+                        aria-label={t.helmetColorLabel}
+                        className="sr-only"
+                      />
+                    </label>
+                  </div>
+                </div>
               </div>
             </div>
           </div>

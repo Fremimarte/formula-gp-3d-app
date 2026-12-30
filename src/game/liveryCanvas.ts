@@ -2,7 +2,9 @@ import * as THREE from 'three';
 import { LiveryFontId, LiveryLayer, LiveryShapeType, LiveryZone } from '../types/game';
 import { drawSponsorLogo, SponsorBrand } from './sponsors';
 
-export const LIVERY_ATLAS_SIZE = 1024;
+export const LIVERY_ATLAS_SIZE = 2048;
+const LIVERY_ATLAS_LOGICAL_SIZE = 1024;
+const LIVERY_ATLAS_SCALE = LIVERY_ATLAS_SIZE / LIVERY_ATLAS_LOGICAL_SIZE;
 
 export interface LiveryZoneRect {
   x: number;
@@ -39,6 +41,13 @@ export function getEmptyLiveryTexture(): THREE.DataTexture {
     sharedEmptyTexture.needsUpdate = true;
   }
   return sharedEmptyTexture;
+}
+
+export function isTextureCanvasReady(tex: THREE.Texture | null | undefined): boolean {
+  if (!tex) return false;
+  const img = tex.image as { width?: number; height?: number } | null | undefined;
+  if (!img) return false;
+  return (img.width ?? 0) > 0 && (img.height ?? 0) > 0;
 }
 
 function getSponsorScratch(w: number, h: number): { canvas: HTMLCanvasElement; ctx: CanvasRenderingContext2D } {
@@ -197,9 +206,9 @@ function drawLayerInstance(
       ctx.fillText(text, 0, fontPx * 0.04);
     }
   } else if (layer.type === 'sponsor' && layer.sponsorId) {
-    // Render transparent logo onto isolated scratch canvas so destination-out cutouts never erase layers below
-    const sw = Math.max(96, Math.min(768, Math.round(w)));
-    const sh = Math.max(24, Math.min(256, Math.round(h)));
+    // Render transparent logo at full atlas scale onto isolated scratch canvas so destination-out cutouts stay razor sharp
+    const sw = Math.max(192, Math.min(1536, Math.round(w * LIVERY_ATLAS_SCALE)));
+    const sh = Math.max(48, Math.min(512, Math.round(h * LIVERY_ATLAS_SCALE)));
     const { canvas: sc, ctx: sctx } = getSponsorScratch(sw, sh);
     drawSponsorLogo(sctx, layer.sponsorId as SponsorBrand, sw, sh, true);
     ctx.drawImage(sc, -hw, -hh, w, h);
@@ -214,6 +223,8 @@ export function renderLiveryCanvas(canvas: HTMLCanvasElement, layers: LiveryLaye
   const ctx = canvas.getContext('2d');
   if (!ctx) return false;
   ctx.clearRect(0, 0, LIVERY_ATLAS_SIZE, LIVERY_ATLAS_SIZE);
+  ctx.save();
+  ctx.scale(LIVERY_ATLAS_SCALE, LIVERY_ATLAS_SCALE);
 
   let drewAny = false;
   for (let i = 0; i < layers.length; i++) {
@@ -235,6 +246,7 @@ export function renderLiveryCanvas(canvas: HTMLCanvasElement, layers: LiveryLaye
       }
     }
   }
+  ctx.restore();
   return drewAny;
 }
 
@@ -254,55 +266,26 @@ export function getLiverySignature(layers: LiveryLayer[] | undefined): string {
 interface CachedLiveryEntry {
   texture: THREE.CanvasTexture;
   canvas: HTMLCanvasElement;
+  layers: LiveryLayer[];
+  hasText: boolean;
   lastUsed: number;
 }
 
-const MAX_CACHED_TEXTURES = 14;
+const MAX_CACHED_TEXTURES = 24;
 const textureCache = new Map<string, CachedLiveryEntry>();
 let lruClock = 0;
 
-export function getLiveryTexture(
-  layers: LiveryLayer[] | undefined,
-  maxAnisotropy = 4
-): { texture: THREE.Texture; hasLivery: boolean } {
-  const sig = getLiverySignature(layers);
-  if (!sig || !layers) {
-    return { texture: getEmptyLiveryTexture(), hasLivery: false };
-  }
-
-  const existing = textureCache.get(sig);
-  if (existing) {
-    existing.lastUsed = ++lruClock;
-    return { texture: existing.texture, hasLivery: true };
-  }
-
-  // Evict oldest unused texture (keep active editing smooth while bounding VRAM)
-  let recycledEntry: CachedLiveryEntry | null = null;
-  if (textureCache.size >= MAX_CACHED_TEXTURES) {
-    let oldestKey: string | null = null;
-    let oldestUse = Infinity;
-    textureCache.forEach((entry, key) => {
-      if (entry.lastUsed < oldestUse) {
-        oldestUse = entry.lastUsed;
-        oldestKey = key;
-      }
-    });
-    if (oldestKey) {
-      recycledEntry = textureCache.get(oldestKey) || null;
-      textureCache.delete(oldestKey);
+function hasVisibleLayers(layers: LiveryLayer[] | undefined): boolean {
+  if (!layers || layers.length === 0) return false;
+  for (let i = 0; i < layers.length; i++) {
+    if (layers[i].visible && layers[i].opacity > 0.002) {
+      return true;
     }
   }
+  return false;
+}
 
-  const canvas = recycledEntry?.canvas ?? document.createElement('canvas');
-  const drew = renderLiveryCanvas(canvas, layers);
-  if (!drew) {
-    if (recycledEntry) {
-      recycledEntry.texture.dispose();
-    }
-    return { texture: getEmptyLiveryTexture(), hasLivery: false };
-  }
-
-  const texture = recycledEntry?.texture ?? new THREE.CanvasTexture(canvas);
+function configureLiveryTexture(texture: THREE.CanvasTexture, maxAnisotropy: number): void {
   texture.colorSpace = THREE.SRGBColorSpace;
   texture.wrapS = THREE.ClampToEdgeWrapping;
   texture.wrapT = THREE.ClampToEdgeWrapping;
@@ -310,9 +293,130 @@ export function getLiveryTexture(
   texture.magFilter = THREE.LinearFilter;
   texture.anisotropy = Math.min(8, maxAnisotropy);
   texture.needsUpdate = true;
+}
 
-  textureCache.set(sig, { texture, canvas, lastUsed: ++lruClock });
-  return { texture, hasLivery: true };
+function createFreshLiveryEntry(
+  layers: LiveryLayer[],
+  maxAnisotropy: number
+): CachedLiveryEntry | null {
+  if (typeof document === 'undefined') return null;
+  // Retry once on a fresh canvas if the first draw unexpectedly fails or yields a 0×0 canvas.
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const canvas = document.createElement('canvas');
+    const drew = renderLiveryCanvas(canvas, layers);
+    if (drew && canvas.width > 0 && canvas.height > 0) {
+      const texture = new THREE.CanvasTexture(canvas);
+      configureLiveryTexture(texture, maxAnisotropy);
+      return {
+        texture,
+        canvas,
+        layers: layers.map((l) => ({ ...l })),
+        hasText: layers.some((l) => l.type === 'text' && l.visible),
+        lastUsed: ++lruClock,
+      };
+    }
+  }
+  return null;
+}
+
+function evictOldestCacheKeyIfNeeded(): void {
+  // Never dispose or mutate evicted textures in-place: menu, garage, or race grid rigs may still reference them.
+  if (textureCache.size < MAX_CACHED_TEXTURES) return;
+  let oldestKey: string | null = null;
+  let oldestUse = Infinity;
+  textureCache.forEach((entry, key) => {
+    if (entry.lastUsed < oldestUse) {
+      oldestUse = entry.lastUsed;
+      oldestKey = key;
+    }
+  });
+  if (oldestKey) {
+    textureCache.delete(oldestKey);
+  }
+}
+
+export function getLiveryTexture(
+  layers: LiveryLayer[] | undefined,
+  maxAnisotropy = 4,
+  fallbackLayers?: LiveryLayer[]
+): { texture: THREE.Texture; hasLivery: boolean } {
+  const activeLayers =
+    layers === undefined && fallbackLayers && fallbackLayers.length > 0
+      ? fallbackLayers
+      : layers;
+  const sig = getLiverySignature(activeLayers);
+  if (!sig || !activeLayers) {
+    return { texture: getEmptyLiveryTexture(), hasLivery: false };
+  }
+
+  const existing = textureCache.get(sig);
+  if (existing) {
+    existing.lastUsed = ++lruClock;
+    if (existing.canvas.width <= 0 || existing.canvas.height <= 0) {
+      if (renderLiveryCanvas(existing.canvas, existing.layers)) {
+        configureLiveryTexture(existing.texture, maxAnisotropy);
+      } else if (hasVisibleLayers(fallbackLayers)) {
+        const fbSig = getLiverySignature(fallbackLayers);
+        const fbExisting = fbSig ? textureCache.get(fbSig) : null;
+        if (fbExisting && fbExisting.canvas.width > 0 && fbExisting.canvas.height > 0) {
+          fbExisting.lastUsed = ++lruClock;
+          fbExisting.texture.needsUpdate = true;
+          return { texture: fbExisting.texture, hasLivery: true };
+        }
+        const fbEntry = createFreshLiveryEntry(fallbackLayers!, maxAnisotropy);
+        if (fbEntry && fbSig) {
+          evictOldestCacheKeyIfNeeded();
+          textureCache.set(fbSig, fbEntry);
+          return { texture: fbEntry.texture, hasLivery: true };
+        }
+      }
+    }
+    return { texture: existing.texture, hasLivery: true };
+  }
+
+  let entry = createFreshLiveryEntry(activeLayers, maxAnisotropy);
+  let targetSig = sig;
+
+  if (!entry && hasVisibleLayers(fallbackLayers) && fallbackLayers !== activeLayers) {
+    const fbSig = getLiverySignature(fallbackLayers);
+    const fbExisting = fbSig ? textureCache.get(fbSig) : null;
+    if (fbExisting && fbExisting.canvas.width > 0 && fbExisting.canvas.height > 0) {
+      fbExisting.lastUsed = ++lruClock;
+      return { texture: fbExisting.texture, hasLivery: true };
+    }
+    entry = createFreshLiveryEntry(fallbackLayers!, maxAnisotropy);
+    targetSig = fbSig;
+  }
+
+  if (!entry || !targetSig) {
+    return { texture: getEmptyLiveryTexture(), hasLivery: false };
+  }
+
+  evictOldestCacheKeyIfNeeded();
+  textureCache.set(targetSig, entry);
+  return { texture: entry.texture, hasLivery: true };
+}
+
+export function markAllLiveryTexturesDirty(): void {
+  if (sharedEmptyTexture) {
+    sharedEmptyTexture.needsUpdate = true;
+  }
+  textureCache.forEach((entry) => {
+    if (entry.canvas.width <= 0 || entry.canvas.height <= 0) {
+      renderLiveryCanvas(entry.canvas, entry.layers);
+    }
+    entry.texture.needsUpdate = true;
+  });
+}
+
+export function rebuildLiveryTextTextures(): void {
+  textureCache.forEach((entry) => {
+    if (entry.hasText || entry.canvas.width <= 0 || entry.canvas.height <= 0) {
+      if (renderLiveryCanvas(entry.canvas, entry.layers)) {
+        entry.texture.needsUpdate = true;
+      }
+    }
+  });
 }
 
 export const LIVERY_WORLD_BOUNDS = {

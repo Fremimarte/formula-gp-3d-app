@@ -24,12 +24,12 @@ export function resolveTargetPixelRatio(
   if (isSoftwareGl) return 1;
   const nativeDpr = window.devicePixelRatio || 1;
   if (resolutionScale === 'low') {
-    return Math.max(0.65, Math.min(nativeDpr * 0.75, 0.9));
+    return Math.max(0.75, Math.min(nativeDpr * 0.75, 1.0));
   }
   if (resolutionScale === 'high') {
-    return Math.min(nativeDpr, 2.0);
+    return Math.min(nativeDpr, 1.5);
   }
-  // 'normal' (Medium default): crisp balance for mobile & desktop
+  // 'normal' (Medium default): crisp yet mobile-friendly resolution capped at 1.5x
   return Math.min(nativeDpr, isMobileViewport ? 1.25 : 1.5);
 }
 
@@ -46,7 +46,7 @@ export function createStudioRenderer(
   renderer.toneMapping = THREE.ACESFilmicToneMapping;
   renderer.toneMappingExposure = 0.98;
   renderer.setClearColor(0x090b10, 1);
-  renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+  renderer.setPixelRatio(isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 1.5));
   renderer.setSize(container.clientWidth || window.innerWidth, container.clientHeight || window.innerHeight);
   renderer.shadowMap.enabled = !isSoftwareGl;
   renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -140,26 +140,26 @@ export function createAsphaltTexture(maxAnisotropy: number): THREE.CanvasTexture
   canvas.height = 512;
   const ctx = canvas.getContext('2d')!;
 
-  // Classic medium-gray F1 tarmac (#7a7e86 calibrated for glare-free outdoor lighting)
-  ctx.fillStyle = '#7a7e86';
+  // Darker matte charcoal F1 tarmac (#52565e calibrated for realistic outdoor contrast without glare)
+  ctx.fillStyle = '#52565e';
   ctx.fillRect(0, 0, 512, 512);
 
   // Subtle aggregate grain
   for (let i = 0; i < 6500; i++) {
     const x = Math.random() * 512;
     const y = Math.random() * 512;
-    const shade = 108 + Math.floor(Math.random() * 26);
+    const shade = 68 + Math.floor(Math.random() * 28);
     ctx.fillStyle = `rgb(${shade}, ${shade + 3}, ${shade + 7})`;
     ctx.fillRect(x, y, 2, 2);
   }
 
   // Rubber racing groove in center (away from crisp 3D white lateral track lines)
   const grad = ctx.createLinearGradient(0, 0, 512, 0);
-  grad.addColorStop(0, 'rgba(34, 37, 44, 0)');
-  grad.addColorStop(0.25, 'rgba(34, 37, 44, 0.14)');
-  grad.addColorStop(0.5, 'rgba(30, 33, 40, 0.24)');
-  grad.addColorStop(0.75, 'rgba(34, 37, 44, 0.14)');
-  grad.addColorStop(1, 'rgba(34, 37, 44, 0)');
+  grad.addColorStop(0, 'rgba(18, 21, 27, 0)');
+  grad.addColorStop(0.25, 'rgba(20, 23, 30, 0.16)');
+  grad.addColorStop(0.5, 'rgba(16, 18, 24, 0.28)');
+  grad.addColorStop(0.75, 'rgba(20, 23, 30, 0.16)');
+  grad.addColorStop(1, 'rgba(18, 21, 27, 0)');
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, 512, 512);
 

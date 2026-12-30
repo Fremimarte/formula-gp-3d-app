@@ -1,7 +1,8 @@
 import * as THREE from 'three';
+import { getDefaultLiveryLayers } from '../data/teams';
 import { getTireCompound } from '../data/tires';
 import { DriverConfig, TeamConfig, TireCompoundId } from '../types/game';
-import { getLiveryTexture } from './liveryCanvas';
+import { getLiveryTexture, isTextureCanvasReady } from './liveryCanvas';
 
 export interface CarRig {
   root: THREE.Group;
@@ -16,6 +17,8 @@ export interface CarRig {
   mirrorsGroup: THREE.Group;
   paintableMeshes: THREE.Mesh[];
   updateLivery: (team: TeamConfig, driver: DriverConfig) => void;
+  refreshTextures: (team?: TeamConfig, driver?: DriverConfig) => boolean;
+  hasReadyTextures: () => boolean;
   setTireCompound: (compoundId: TireCompoundId) => void;
   setSteerAngle: (angleRad: number) => void;
   setSuspensionAttitude: (pitchRad: number, rollRad: number) => void;
@@ -30,11 +33,13 @@ export interface CarRig {
     yawRad?: number,
     pitchRad?: number
   ) => void;
+  setTcamRearCulled: (culled: boolean) => void;
   setHaloVisible: (visible: boolean) => void;
   setMirrorsVisible: (visible: boolean) => void;
   setMirrorTexture: (tex: THREE.Texture | null) => void;
   setDashboardActive: (active: boolean) => void;
   setDashboardTelemetry: (gear: number, speedKph: number, rpm: number) => void;
+  setCastShadow: (enabled: boolean) => void;
   dispose: () => void;
 }
 
@@ -195,25 +200,25 @@ function getSharedIdleDashTexture(): THREE.CanvasTexture | null {
   return tex;
 }
 
-const sharedNumberTextures = new Map<number, THREE.CanvasTexture>();
+const NUMBER_CANVAS_W = 256;
+const NUMBER_CANVAS_H = 176;
 
-function getSharedNumberTexture(rawNumber: number): THREE.CanvasTexture | null {
-  const num = Math.max(1, Math.min(99, Math.round(rawNumber || 1)));
-  const existing = sharedNumberTextures.get(num);
-  if (existing) return existing;
-  if (typeof document === 'undefined') return null;
+interface CachedNumberEntry {
+  texture: THREE.CanvasTexture;
+  canvas: HTMLCanvasElement;
+}
 
-  const w = 256;
-  const h = 176;
-  const canvas = document.createElement('canvas');
-  canvas.width = w;
-  canvas.height = h;
+const sharedNumberTextures = new Map<number, CachedNumberEntry>();
+
+function drawNumberCanvas(canvas: HTMLCanvasElement, num: number): boolean {
+  if (canvas.width !== NUMBER_CANVAS_W) canvas.width = NUMBER_CANVAS_W;
+  if (canvas.height !== NUMBER_CANVAS_H) canvas.height = NUMBER_CANVAS_H;
   const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
+  if (!ctx) return false;
 
   const text = String(num);
   const fontSize = text.length === 1 ? 148 : 138;
-  ctx.clearRect(0, 0, w, h);
+  ctx.clearRect(0, 0, NUMBER_CANVAS_W, NUMBER_CANVAS_H);
   ctx.font = `italic 700 ${fontSize}px "Chakra Petch", system-ui, sans-serif`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
@@ -222,16 +227,66 @@ function getSharedNumberTexture(rawNumber: number): THREE.CanvasTexture | null {
 
   ctx.strokeStyle = '#090b10';
   ctx.lineWidth = text.length === 1 ? 18 : 17;
-  ctx.strokeText(text, w * 0.48, h * 0.53);
+  ctx.strokeText(text, NUMBER_CANVAS_W * 0.48, NUMBER_CANVAS_H * 0.53);
 
   ctx.fillStyle = '#ffffff';
-  ctx.fillText(text, w * 0.48, h * 0.53);
+  ctx.fillText(text, NUMBER_CANVAS_W * 0.48, NUMBER_CANVAS_H * 0.53);
+  return canvas.width > 0 && canvas.height > 0;
+}
 
-  const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.anisotropy = 4;
-  sharedNumberTextures.set(num, tex);
-  return tex;
+function getSharedNumberTexture(rawNumber: number): THREE.CanvasTexture | null {
+  const num = Math.max(1, Math.min(99, Math.round(rawNumber || 1)));
+  const existing = sharedNumberTextures.get(num);
+  if (existing) {
+    if (existing.canvas.width <= 0 || existing.canvas.height <= 0) {
+      if (drawNumberCanvas(existing.canvas, num)) {
+        existing.texture.needsUpdate = true;
+      }
+    }
+    return existing.texture;
+  }
+  if (typeof document === 'undefined') return null;
+
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const canvas = document.createElement('canvas');
+    if (drawNumberCanvas(canvas, num)) {
+      const tex = new THREE.CanvasTexture(canvas);
+      tex.colorSpace = THREE.SRGBColorSpace;
+      tex.anisotropy = 4;
+      tex.needsUpdate = true;
+      sharedNumberTextures.set(num, { texture: tex, canvas });
+      return tex;
+    }
+  }
+  return null;
+}
+
+export function markSharedCarTexturesDirty(): void {
+  if (sharedIdleDashTex) {
+    const img = sharedIdleDashTex.image as HTMLCanvasElement | undefined;
+    if (img && (img.width <= 0 || img.height <= 0)) {
+      const scale = getDashScale();
+      img.width = Math.round(DASH_W * scale);
+      img.height = Math.round(DASH_H * scale);
+      const ctx = img.getContext('2d');
+      if (ctx) drawWheelDashboard(ctx, 0, 0, 1, false);
+    }
+    sharedIdleDashTex.needsUpdate = true;
+  }
+  sharedNumberTextures.forEach((entry, num) => {
+    if (entry.canvas.width <= 0 || entry.canvas.height <= 0) {
+      drawNumberCanvas(entry.canvas, num);
+    }
+    entry.texture.needsUpdate = true;
+  });
+}
+
+export function rebuildSharedNumberTextures(): void {
+  sharedNumberTextures.forEach((entry, num) => {
+    if (drawNumberCanvas(entry.canvas, num)) {
+      entry.texture.needsUpdate = true;
+    }
+  });
 }
 
 interface BakedChunk {
@@ -433,14 +488,22 @@ function buildMergedUvDecalGeo(geos: THREE.BufferGeometry[]): THREE.BufferGeomet
 interface CarGeometryTemplates {
   contactPlaneGeo: THREE.BufferGeometry;
   bodyPrimaryGeo: THREE.BufferGeometry;
+  bodyPrimaryNoRearGeo: THREE.BufferGeometry;
+  tcamRearPrimaryGeo: THREE.BufferGeometry;
   bodySecondaryGeo: THREE.BufferGeometry;
+  bodySecondaryNoRearGeo: THREE.BufferGeometry;
+  tcamRearSecondaryGeo: THREE.BufferGeometry;
   bodyAccentGeo: THREE.BufferGeometry;
   haloPrimaryGeo: THREE.BufferGeometry;
   haloSecondaryGeo: THREE.BufferGeometry;
   haloStripeGeo: THREE.BufferGeometry;
   haloCarbonGeo: THREE.BufferGeometry;
   bodyCarbonGeo: THREE.BufferGeometry;
+  bodyCarbonNoRearGeo: THREE.BufferGeometry;
+  tcamRearCarbonGeo: THREE.BufferGeometry;
   bodyDarkCarbonGeo: THREE.BufferGeometry;
+  bodyDarkCarbonNoRearGeo: THREE.BufferGeometry;
+  tcamRearDarkCarbonGeo: THREE.BufferGeometry;
   numberDecalsGeo: THREE.BufferGeometry;
   drsFlapGeo: THREE.BufferGeometry;
   tCamBarGeo: THREE.BufferGeometry;
@@ -484,6 +547,10 @@ function getCarGeometryTemplates(): CarGeometryTemplates {
   const haloCarbonChunks: BakedChunk[] = [];
   const carbonChunks: BakedChunk[] = [];
   const darkCarbonChunks: BakedChunk[] = [];
+  const tcamRearPrimaryChunks: BakedChunk[] = [];
+  const tcamRearSecondaryChunks: BakedChunk[] = [];
+  const tcamRearCarbonChunks: BakedChunk[] = [];
+  const tcamRearDarkCarbonChunks: BakedChunk[] = [];
 
   // 1. Floor Plank & Diffuser (dark carbon base)
   const floorShape = new THREE.Shape();
@@ -754,17 +821,20 @@ function getCarGeometryTemplates(): CarGeometryTemplates {
     engineCoverFlatGeo,
     (_nx, ny, nz) => nz < -0.5 || ny < -0.5
   );
-  primaryChunks.push({ geo: engineCoverFlatGeo, matrix: makeMatrix(0, 0.56, 1.12) });
+  // Engine cover, roll-hoop airbox, airbox inlet, intake strip, dorsal fin & T-Cam stalk
+  // are grouped so forward T-CAM on the player car can cull them (they enclose camZ ≈ 0.38
+  // and clip the near plane as a full-width horizontal bodywork line when T-CAM is lowered).
+  tcamRearPrimaryChunks.push({ geo: engineCoverFlatGeo, matrix: makeMatrix(0, 0.56, 1.12) });
 
-  secondaryChunks.push({
+  tcamRearSecondaryChunks.push({
     geo: new THREE.BoxGeometry(0.32, 0.12, 0.58),
     matrix: makeMatrix(0, 0.69, 0.9, 0.25, 0, 0),
   });
-  primaryChunks.push({
+  tcamRearPrimaryChunks.push({
     geo: new THREE.BoxGeometry(0.28, 0.22, 0.26),
     matrix: makeMatrix(0, 0.82, 0.46),
   });
-  darkCarbonChunks.push({
+  tcamRearDarkCarbonChunks.push({
     geo: new THREE.BoxGeometry(0.18, 0.14, 0.06),
     matrix: makeMatrix(0, 0.82, 0.34),
   });
@@ -778,9 +848,9 @@ function getCarGeometryTemplates(): CarGeometryTemplates {
   finShape.closePath();
   const finGeo = new THREE.ExtrudeGeometry(finShape, { depth: 0.03, bevelEnabled: false });
   finGeo.rotateY(-Math.PI / 2);
-  secondaryChunks.push({ geo: finGeo, matrix: makeMatrix(0.015, 0.62, 0.56) });
+  tcamRearSecondaryChunks.push({ geo: finGeo, matrix: makeMatrix(0.015, 0.62, 0.56) });
 
-  carbonChunks.push({
+  tcamRearCarbonChunks.push({
     geo: new THREE.BoxGeometry(0.05, 0.08, 0.08),
     matrix: makeMatrix(0, 0.96, 0.46),
   });
@@ -1782,7 +1852,35 @@ function getCarGeometryTemplates(): CarGeometryTemplates {
   // 9. Wheels & Front Aero Eyebrows (4 wheel main vertex-colored templates + 4 flush rim rings + dual-side compound stripes + 2 eyebrows)
   const wheelRadius = 0.35;
   const buildWheelMainGeo = (width: number, side: -1 | 1): THREE.BufferGeometry => {
-    const tireGeo = new THREE.CylinderGeometry(wheelRadius, wheelRadius, width, 18);
+    const halfW = width * 0.5;
+    const shoulderBevel = 0.018;
+    const shoulderSteps = 3;
+    const flatR = wheelRadius - shoulderBevel;
+    const flatHalfW = halfW - shoulderBevel;
+    const tireProfile: THREE.Vector2[] = [
+      new THREE.Vector2(0, -halfW),
+      new THREE.Vector2(flatR, -halfW),
+    ];
+    for (let i = 1; i <= shoulderSteps; i++) {
+      const a = (i / shoulderSteps) * (Math.PI / 2);
+      tireProfile.push(
+        new THREE.Vector2(
+          flatR + Math.sin(a) * shoulderBevel,
+          -flatHalfW - Math.cos(a) * shoulderBevel
+        )
+      );
+    }
+    for (let i = 0; i <= shoulderSteps; i++) {
+      const a = (i / shoulderSteps) * (Math.PI / 2);
+      tireProfile.push(
+        new THREE.Vector2(
+          flatR + Math.cos(a) * shoulderBevel,
+          flatHalfW + Math.sin(a) * shoulderBevel
+        )
+      );
+    }
+    tireProfile.push(new THREE.Vector2(0, halfW));
+    const tireGeo = new THREE.LatheGeometry(tireProfile, 18);
     tireGeo.rotateZ(Math.PI / 2);
 
     const coverGeo = new THREE.CylinderGeometry(wheelRadius * 0.68, wheelRadius * 0.68, width + 0.002, 18);
@@ -1874,17 +1972,58 @@ function getCarGeometryTemplates(): CarGeometryTemplates {
     ecRightDecalGeo,
   ]);
 
+  const cloneChunks = (chunks: BakedChunk[]): BakedChunk[] =>
+    chunks.map((c) => ({ geo: c.geo.clone(), matrix: c.matrix }));
+
+  const bodyPrimaryGeo = mergeBakedChunks(
+    [...cloneChunks(primaryChunks), ...cloneChunks(tcamRearPrimaryChunks)],
+    false,
+    true
+  );
+  const bodyPrimaryNoRearGeo = mergeBakedChunks(primaryChunks, false, true);
+  const tcamRearPrimaryGeo = mergeBakedChunks(tcamRearPrimaryChunks, false, true);
+
+  const bodySecondaryGeo = mergeBakedChunks(
+    [...cloneChunks(secondaryChunks), ...cloneChunks(tcamRearSecondaryChunks)],
+    false,
+    true
+  );
+  const bodySecondaryNoRearGeo = mergeBakedChunks(secondaryChunks, false, true);
+  const tcamRearSecondaryGeo = mergeBakedChunks(tcamRearSecondaryChunks, false, true);
+
+  const bodyCarbonGeo = mergeBakedChunks([
+    ...cloneChunks(carbonChunks),
+    ...cloneChunks(tcamRearCarbonChunks),
+  ]);
+  const bodyCarbonNoRearGeo = mergeBakedChunks(carbonChunks);
+  const tcamRearCarbonGeo = mergeBakedChunks(tcamRearCarbonChunks);
+
+  const bodyDarkCarbonGeo = mergeBakedChunks([
+    ...cloneChunks(darkCarbonChunks),
+    ...cloneChunks(tcamRearDarkCarbonChunks),
+  ]);
+  const bodyDarkCarbonNoRearGeo = mergeBakedChunks(darkCarbonChunks);
+  const tcamRearDarkCarbonGeo = mergeBakedChunks(tcamRearDarkCarbonChunks);
+
   cachedTemplates = {
     contactPlaneGeo,
-    bodyPrimaryGeo: mergeBakedChunks(primaryChunks, false, true),
-    bodySecondaryGeo: mergeBakedChunks(secondaryChunks, false, true),
+    bodyPrimaryGeo,
+    bodyPrimaryNoRearGeo,
+    tcamRearPrimaryGeo,
+    bodySecondaryGeo,
+    bodySecondaryNoRearGeo,
+    tcamRearSecondaryGeo,
     bodyAccentGeo: mergeBakedChunks(accentChunks, false, true),
     haloPrimaryGeo: mergeBakedChunks(haloPrimaryChunks, false, true),
     haloSecondaryGeo: mergeBakedChunks(haloSecondaryChunks, false, true),
     haloStripeGeo: mergeBakedChunks(haloStripeChunks),
     haloCarbonGeo: mergeBakedChunks(haloCarbonChunks),
-    bodyCarbonGeo: mergeBakedChunks(carbonChunks),
-    bodyDarkCarbonGeo: mergeBakedChunks(darkCarbonChunks),
+    bodyCarbonGeo,
+    bodyCarbonNoRearGeo,
+    tcamRearCarbonGeo,
+    bodyDarkCarbonGeo,
+    bodyDarkCarbonNoRearGeo,
+    tcamRearDarkCarbonGeo,
     numberDecalsGeo,
     drsFlapGeo,
     tCamBarGeo,
@@ -2083,7 +2222,13 @@ export function createF1CarRig(
   };
 
   // Per-car livery materials (clean matte finish without glossy reflections + richer saturated liveries)
-  const initialLivery = getLiveryTexture(team.liveryLayers, 4);
+  let lastTeamConfig = team;
+  let lastDriverConfig = driver;
+  const initialLivery = getLiveryTexture(
+    team.liveryLayers,
+    4,
+    getDefaultLiveryLayers(team.id)
+  );
   const liveryUniforms = {
     uLiveryMap: { value: initialLivery.texture },
     uHasLivery: { value: initialLivery.hasLivery ? 1.0 : 0.0 },
@@ -2342,15 +2487,28 @@ if (uHasLivery > 0.5 && vLiveryMask > 0.5) {
   const recvDetailShadow = enableShadows && castMinorShadows;
   const castWheels = enableShadows && castWheelShadows;
 
+  const shadowCasterMeshes: THREE.Mesh[] = [];
+  let lastCastShadow = enableShadows;
+
   // Merged Chassis & Aero Silhouette Meshes
-  const bodyPrimary = new THREE.Mesh(tpl.bodyPrimaryGeo, primaryMat);
+  // Player car (enableLiveDash) splits the roll-hoop airbox / engine cover / T-Cam stalk & bar
+  // into tcamRearGroup so forward T-CAM can cull them without affecting AI cars or rear/chase views.
+  const bodyPrimary = new THREE.Mesh(
+    enableLiveDash ? tpl.bodyPrimaryNoRearGeo : tpl.bodyPrimaryGeo,
+    primaryMat
+  );
   bodyPrimary.castShadow = enableShadows;
   bodyPrimary.receiveShadow = enableShadows;
+  if (enableShadows) shadowCasterMeshes.push(bodyPrimary);
   bodyGroup.add(bodyPrimary);
 
-  const bodySecondary = new THREE.Mesh(tpl.bodySecondaryGeo, secondaryMat);
+  const bodySecondary = new THREE.Mesh(
+    enableLiveDash ? tpl.bodySecondaryNoRearGeo : tpl.bodySecondaryGeo,
+    secondaryMat
+  );
   bodySecondary.castShadow = enableShadows;
   bodySecondary.receiveShadow = enableShadows;
+  if (enableShadows) shadowCasterMeshes.push(bodySecondary);
   bodyGroup.add(bodySecondary);
 
   const bodyAccent = new THREE.Mesh(tpl.bodyAccentGeo, accentMat);
@@ -2365,11 +2523,13 @@ if (uHasLivery > 0.5 && vLiveryMask > 0.5) {
   const haloPrimaryMesh = new THREE.Mesh(tpl.haloPrimaryGeo, haloPrimaryMat);
   haloPrimaryMesh.castShadow = castDetailShadow;
   haloPrimaryMesh.receiveShadow = recvDetailShadow;
+  if (castDetailShadow) shadowCasterMeshes.push(haloPrimaryMesh);
   haloGroup.add(haloPrimaryMesh);
 
   const haloSecondaryMesh = new THREE.Mesh(tpl.haloSecondaryGeo, haloSecondaryMat);
   haloSecondaryMesh.castShadow = castDetailShadow;
   haloSecondaryMesh.receiveShadow = recvDetailShadow;
+  if (castDetailShadow) shadowCasterMeshes.push(haloSecondaryMesh);
   haloGroup.add(haloSecondaryMesh);
 
   const haloStripeMesh = new THREE.Mesh(tpl.haloStripeGeo, haloStripeMat);
@@ -2379,16 +2539,25 @@ if (uHasLivery > 0.5 && vLiveryMask > 0.5) {
   const haloCarbonMesh = new THREE.Mesh(tpl.haloCarbonGeo, shared.carbonMat);
   haloCarbonMesh.castShadow = castDetailShadow;
   haloCarbonMesh.receiveShadow = recvDetailShadow;
+  if (castDetailShadow) shadowCasterMeshes.push(haloCarbonMesh);
   haloGroup.add(haloCarbonMesh);
 
-  const bodyCarbon = new THREE.Mesh(tpl.bodyCarbonGeo, shared.carbonMat);
+  const bodyCarbon = new THREE.Mesh(
+    enableLiveDash ? tpl.bodyCarbonNoRearGeo : tpl.bodyCarbonGeo,
+    shared.carbonMat
+  );
   bodyCarbon.castShadow = castDetailShadow;
   bodyCarbon.receiveShadow = enableShadows;
+  if (castDetailShadow) shadowCasterMeshes.push(bodyCarbon);
   bodyGroup.add(bodyCarbon);
 
-  const bodyDarkCarbon = new THREE.Mesh(tpl.bodyDarkCarbonGeo, shared.darkCarbonMat);
+  const bodyDarkCarbon = new THREE.Mesh(
+    enableLiveDash ? tpl.bodyDarkCarbonNoRearGeo : tpl.bodyDarkCarbonGeo,
+    shared.darkCarbonMat
+  );
   bodyDarkCarbon.castShadow = castDetailShadow;
   bodyDarkCarbon.receiveShadow = recvDetailShadow;
+  if (castDetailShadow) shadowCasterMeshes.push(bodyDarkCarbon);
   bodyGroup.add(bodyDarkCarbon);
 
   const numberDecalsMesh = new THREE.Mesh(tpl.numberDecalsGeo, numberMat);
@@ -2396,7 +2565,46 @@ if (uHasLivery > 0.5 && vLiveryMask > 0.5) {
   bodyGroup.add(numberDecalsMesh);
 
   const tCamBar = new THREE.Mesh(tpl.tCamBarGeo, shared.eyebrowYellowMat);
-  bodyGroup.add(tCamBar);
+  let tcamRearGroup: THREE.Group | null = null;
+  const paintableMeshes: THREE.Mesh[] = [
+    bodyPrimary,
+    bodySecondary,
+    bodyAccent,
+    haloPrimaryMesh,
+    haloSecondaryMesh,
+  ];
+  if (enableLiveDash) {
+    tcamRearGroup = new THREE.Group();
+    const tcamRearPrimary = new THREE.Mesh(tpl.tcamRearPrimaryGeo, primaryMat);
+    tcamRearPrimary.castShadow = enableShadows;
+    tcamRearPrimary.receiveShadow = enableShadows;
+    if (enableShadows) shadowCasterMeshes.push(tcamRearPrimary);
+    tcamRearGroup.add(tcamRearPrimary);
+
+    const tcamRearSecondary = new THREE.Mesh(tpl.tcamRearSecondaryGeo, secondaryMat);
+    tcamRearSecondary.castShadow = enableShadows;
+    tcamRearSecondary.receiveShadow = enableShadows;
+    if (enableShadows) shadowCasterMeshes.push(tcamRearSecondary);
+    tcamRearGroup.add(tcamRearSecondary);
+
+    const tcamRearCarbon = new THREE.Mesh(tpl.tcamRearCarbonGeo, shared.carbonMat);
+    tcamRearCarbon.castShadow = castDetailShadow;
+    tcamRearCarbon.receiveShadow = enableShadows;
+    if (castDetailShadow) shadowCasterMeshes.push(tcamRearCarbon);
+    tcamRearGroup.add(tcamRearCarbon);
+
+    const tcamRearDarkCarbon = new THREE.Mesh(tpl.tcamRearDarkCarbonGeo, shared.darkCarbonMat);
+    tcamRearDarkCarbon.castShadow = castDetailShadow;
+    tcamRearDarkCarbon.receiveShadow = recvDetailShadow;
+    if (castDetailShadow) shadowCasterMeshes.push(tcamRearDarkCarbon);
+    tcamRearGroup.add(tcamRearDarkCarbon);
+
+    tcamRearGroup.add(tCamBar);
+    bodyGroup.add(tcamRearGroup);
+    paintableMeshes.push(tcamRearPrimary, tcamRearSecondary);
+  } else {
+    bodyGroup.add(tCamBar);
+  }
 
   const exhaustPipe = new THREE.Mesh(tpl.exhaustGeo, shared.exhaustMat);
   bodyGroup.add(exhaustPipe);
@@ -2411,6 +2619,7 @@ if (uHasLivery > 0.5 && vLiveryMask > 0.5) {
   const mirrorPods = new THREE.Mesh(tpl.mirrorCarbonGeo, shared.carbonMat);
   mirrorPods.castShadow = castDetailShadow;
   mirrorPods.receiveShadow = recvDetailShadow;
+  if (castDetailShadow) shadowCasterMeshes.push(mirrorPods);
   mirrorsGroup.add(mirrorPods);
 
   let ownMirrorMat: THREE.MeshBasicMaterial | null = null;
@@ -2430,6 +2639,7 @@ if (uHasLivery > 0.5 && vLiveryMask > 0.5) {
   drsFlap.rotation.x = -0.48;
   drsFlap.castShadow = castDetailShadow;
   drsFlap.receiveShadow = recvDetailShadow;
+  if (castDetailShadow) shadowCasterMeshes.push(drsFlap);
   rearWingGroup.add(drsFlap);
 
   // Driver Helmet (hidden in Cockpit / T-CAM; raised to align naturally with mirrors and Halo)
@@ -2438,6 +2648,7 @@ if (uHasLivery > 0.5 && vLiveryMask > 0.5) {
   const helmetShell = new THREE.Mesh(tpl.helmetShellGeo, helmetMat);
   helmetShell.castShadow = castDetailShadow;
   helmetShell.receiveShadow = recvDetailShadow;
+  if (castDetailShadow) shadowCasterMeshes.push(helmetShell);
   helmetGroup.add(helmetShell);
 
   const visor = new THREE.Mesh(tpl.visorGeo, shared.visorMat);
@@ -2488,6 +2699,7 @@ if (uHasLivery > 0.5 && vLiveryMask > 0.5) {
     const mainMesh = new THREE.Mesh(mainGeo, shared.wheelPartsMat);
     mainMesh.castShadow = castWheels;
     mainMesh.receiveShadow = recvDetailShadow;
+    if (castWheels) shadowCasterMeshes.push(mainMesh);
     wheelGroup.add(mainMesh);
 
     const ringMesh = new THREE.Mesh(ringGeo, rimMat);
@@ -2539,6 +2751,24 @@ if (uHasLivery > 0.5 && vLiveryMask > 0.5) {
   let lastDashShiftFlash = -1;
   let lastDashUpdateMs = -1000;
 
+  // Freeze local matrices on static internal car parts (parent world matrices still propagate normally)
+  const dynamicCarNodes = new Set<THREE.Object3D>([
+    root,
+    bodyGroup,
+    frontLeftSteer,
+    frontRightSteer,
+    steeringWheelGroup,
+    drsFlap,
+    helmetGroup,
+    ...wheels,
+  ]);
+  root.updateMatrixWorld(true);
+  root.traverse((obj) => {
+    if (!dynamicCarNodes.has(obj)) {
+      obj.matrixAutoUpdate = false;
+    }
+  });
+
   return {
     root,
     bodyGroup,
@@ -2550,8 +2780,10 @@ if (uHasLivery > 0.5 && vLiveryMask > 0.5) {
     helmetGroup,
     haloGroup,
     mirrorsGroup,
-    paintableMeshes: [bodyPrimary, bodySecondary, bodyAccent, haloPrimaryMesh, haloSecondaryMesh],
+    paintableMeshes,
     updateLivery(nextTeam: TeamConfig, nextDriver: DriverConfig) {
+      lastTeamConfig = nextTeam;
+      lastDriverConfig = nextDriver;
       const nextPrimary = saturateColor(nextTeam.primaryColor, 0.18, -0.02);
       const nextSecondary = saturateColor(nextTeam.secondaryColor, 0.16, 0);
       primaryMat.color.copy(nextPrimary);
@@ -2562,18 +2794,71 @@ if (uHasLivery > 0.5 && vLiveryMask > 0.5) {
       rimMat.color.copy(saturateColor(nextTeam.rimColor, 0.2, 0));
       haloStripeMat.color.copy(saturateColor(nextTeam.haloStripeColor, 0.18, 0));
       helmetMat.color.copy(saturateColor(nextDriver.helmetColor, 0.16, 0));
-      const nextLivery = getLiveryTexture(nextTeam.liveryLayers, 4);
-      liveryUniforms.uLiveryMap.value = nextLivery.texture;
+      const nextLivery = getLiveryTexture(
+        nextTeam.liveryLayers,
+        4,
+        getDefaultLiveryLayers(nextTeam.id)
+      );
+      if (liveryUniforms.uLiveryMap.value !== nextLivery.texture || !isTextureCanvasReady(liveryUniforms.uLiveryMap.value)) {
+        liveryUniforms.uLiveryMap.value = nextLivery.texture;
+        nextLivery.texture.needsUpdate = true;
+      }
       liveryUniforms.uHasLivery.value = nextLivery.hasLivery ? 1.0 : 0.0;
       const nextNum = Math.max(1, Math.min(99, Math.round(nextDriver.number || 1)));
-      if (nextNum !== currentDriverNumber) {
+      const nextNumTex = getSharedNumberTexture(nextNum);
+      if (
+        nextNum !== currentDriverNumber ||
+        !numberMat.map ||
+        numberMat.map !== nextNumTex ||
+        !isTextureCanvasReady(numberMat.map)
+      ) {
         currentDriverNumber = nextNum;
-        const nextNumTex = getSharedNumberTexture(nextNum);
-        if (numberMat.map !== nextNumTex) {
+        if (nextNumTex) {
           numberMat.map = nextNumTex;
+          nextNumTex.needsUpdate = true;
           numberMat.needsUpdate = true;
         }
       }
+    },
+    hasReadyTextures(): boolean {
+      const numReady = isTextureCanvasReady(numberMat.map);
+      const liveryReady =
+        liveryUniforms.uHasLivery.value < 0.5 ||
+        isTextureCanvasReady(liveryUniforms.uLiveryMap.value);
+      return numReady && liveryReady;
+    },
+    refreshTextures(nextTeam?: TeamConfig, nextDriver?: DriverConfig): boolean {
+      const activeTeam = nextTeam ?? lastTeamConfig;
+      const activeDriver = nextDriver ?? lastDriverConfig;
+      lastTeamConfig = activeTeam;
+      lastDriverConfig = activeDriver;
+      const refreshedLivery = getLiveryTexture(
+        activeTeam.liveryLayers,
+        4,
+        getDefaultLiveryLayers(activeTeam.id)
+      );
+      liveryUniforms.uLiveryMap.value = refreshedLivery.texture;
+      refreshedLivery.texture.needsUpdate = true;
+      liveryUniforms.uHasLivery.value = refreshedLivery.hasLivery ? 1.0 : 0.0;
+      const nextNum = Math.max(1, Math.min(99, Math.round(activeDriver.number || 1)));
+      currentDriverNumber = nextNum;
+      const refreshedNumTex = getSharedNumberTexture(nextNum);
+      if (refreshedNumTex) {
+        numberMat.map = refreshedNumTex;
+        refreshedNumTex.needsUpdate = true;
+        numberMat.needsUpdate = true;
+      }
+      if (sharedIdleDashTex) {
+        sharedIdleDashTex.needsUpdate = true;
+      }
+      if (liveDashTex) {
+        liveDashTex.needsUpdate = true;
+      }
+      return (
+        isTextureCanvasReady(numberMat.map) &&
+        (liveryUniforms.uHasLivery.value < 0.5 ||
+          isTextureCanvasReady(liveryUniforms.uLiveryMap.value))
+      );
     },
     setTireCompound(compoundId: TireCompoundId) {
       const mat = shared.tireStripeMats[compoundId] || shared.tireStripeMats.medium;
@@ -2635,6 +2920,11 @@ if (uHasLivery > 0.5 && vLiveryMask > 0.5) {
         helmetGroup.position.set(0, posY, posZ);
         helmetGroup.scale.set(scale, scale, scale);
         helmetGroup.rotation.set(pitchRad, yawRad, 0);
+      }
+    },
+    setTcamRearCulled(culled: boolean) {
+      if (tcamRearGroup) {
+        tcamRearGroup.visible = !culled;
       }
     },
     setHaloVisible(visible: boolean) {
@@ -2703,6 +2993,13 @@ if (uHasLivery > 0.5 && vLiveryMask > 0.5) {
       lastDashShiftFlash = shiftFlash;
       drawWheelDashboard(liveDashCtx, gear, clampedKph, rpmBucket, shiftFlash === 1);
       liveDashTex.needsUpdate = true;
+    },
+    setCastShadow(enabled: boolean) {
+      if (!enableShadows || lastCastShadow === enabled) return;
+      lastCastShadow = enabled;
+      for (let i = 0; i < shadowCasterMeshes.length; i++) {
+        shadowCasterMeshes[i].castShadow = enabled;
+      }
     },
     dispose() {
       if (liveDashTex) {

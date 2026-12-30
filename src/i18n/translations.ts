@@ -61,6 +61,7 @@ export interface TranslationDict {
   drsOpen: string;
   youLabel: string;
   leaderLabel: string;
+  winnerBannerLabel: string;
   paused: string;
   resume: string;
   restartRace: string;
@@ -156,6 +157,26 @@ export interface TranslationDict {
   drsModeLabel: string;
   drsAuto: string;
   drsManual: string;
+  pitStopModeLabel: string;
+  pitModeManual: string;
+  pitModeAuto: string;
+  pitConfirmTire: string;
+  pitTapGreenHint: string;
+  pitFastBonus: string;
+  pitRecordBonus: string;
+  pitDoneLabel: string;
+  settingsTabGraphics: string;
+  settingsTabControls: string;
+  settingsTabGameplay: string;
+  settingsTabAudio: string;
+  settingsTabGeneral: string;
+  settingsResetDefaults: string;
+  settingsResetConfirm: string;
+  settingsResetDone: string;
+  settingsVersionLabel: string;
+  pitModeAutoHint: string;
+  pitModeManualHint: string;
+  audioSfxHint: string;
   rearViewLabel: string;
   weatherModeLabel: string;
   weatherDry: string;
@@ -455,7 +476,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
     circuitModalTitle: 'SELECT CIRCUIT',
     circuits: {
       austria: {
-        name: 'RED BULL RING',
+        name: 'SPIELBERG',
         country: 'Austria',
         subtitle: 'Spielberg, Austria · 4.318 km · 10 Turns',
         grandPrix: 'AUSTRIAN GRAND PRIX',
@@ -473,7 +494,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '4.309 km · 15 Turns · 2 DRS',
       },
       hungaroring: {
-        name: 'HUNGARORING',
+        name: 'BUDAPEST',
         country: 'Hungary',
         subtitle: 'Mogyoród, Hungary · 4.381 km · 14 Turns',
         grandPrix: 'HUNGARIAN GRAND PRIX',
@@ -536,7 +557,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '5.891 km · 18 Turns · 2 DRS',
       },
       mexico: {
-        name: 'HERMANOS RODRÍGUEZ',
+        name: 'MEXICO CITY',
         country: 'Mexico',
         subtitle: 'Mexico City · 4.304 km · 17 Turns',
         grandPrix: 'MEXICO CITY GRAND PRIX',
@@ -563,7 +584,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '5.278 km · 14 Turns · 2 DRS',
       },
       bahrain: {
-        name: 'BAHRAIN',
+        name: 'SAKHIR',
         country: 'Bahrain',
         subtitle: 'Sakhir · 5.412 km · 15 Turns',
         grandPrix: 'BAHRAIN GRAND PRIX',
@@ -590,7 +611,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '6.003 km · 20 Turns · 2 DRS',
       },
       canada: {
-        name: 'CANADA',
+        name: 'MONTREAL',
         country: 'Canada',
         subtitle: 'Montreal · 4.361 km · 14 Turns',
         grandPrix: 'CANADIAN GRAND PRIX',
@@ -608,7 +629,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '4.259 km · 14 Turns · 2 DRS',
       },
       singapore: {
-        name: 'SINGAPORE',
+        name: 'MARINA BAY',
         country: 'Singapore',
         subtitle: 'Marina Bay · 4.940 km · 19 Turns',
         grandPrix: 'SINGAPORE GRAND PRIX',
@@ -626,7 +647,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '5.543 km · 15 Turns · 2 DRS',
       },
       hockenheim: {
-        name: 'HOCKENHEIMRING',
+        name: 'HOCKENHEIM',
         country: 'Germany',
         subtitle: 'Hockenheim · 4.574 km · 17 Turns',
         grandPrix: 'GERMAN GRAND PRIX',
@@ -635,7 +656,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '4.574 km · 17 Turns · 2 DRS',
       },
       paulRicard: {
-        name: 'PAUL RICARD',
+        name: 'LE CASTELLET',
         country: 'France',
         subtitle: 'Le Castellet · 5.842 km · 15 Turns',
         grandPrix: 'FRENCH GRAND PRIX',
@@ -680,6 +701,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
     drsOpen: 'DRS OPEN',
     youLabel: 'YOU',
     leaderLabel: 'LEADER',
+    winnerBannerLabel: 'WINNER',
     paused: 'RACE PAUSED',
     resume: 'Resume',
     restartRace: 'Restart Race',
@@ -775,6 +797,26 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
     drsModeLabel: 'DRS Activation',
     drsAuto: 'Automatic',
     drsManual: 'Manual',
+    pitStopModeLabel: 'Pit Stop Mode',
+    pitModeManual: 'Manual',
+    pitModeAuto: 'Automatic',
+    pitConfirmTire: 'CONFIRM',
+    pitTapGreenHint: 'TAP GREEN TIRE',
+    pitFastBonus: 'FAST STOP!',
+    pitRecordBonus: 'LIGHTNING STOP!',
+    pitDoneLabel: 'DONE',
+    settingsTabGraphics: 'Graphics',
+    settingsTabControls: 'Controls',
+    settingsTabGameplay: 'Pit / Play',
+    settingsTabAudio: 'Audio',
+    settingsTabGeneral: 'General',
+    settingsResetDefaults: 'Reset Defaults',
+    settingsResetConfirm: 'Confirm Reset?',
+    settingsResetDone: 'Defaults restored',
+    settingsVersionLabel: 'Version',
+    pitModeAutoHint: 'Automatic 2.4s pit stop',
+    pitModeManualHint: 'Interactive 4-tire pit minigame',
+    audioSfxHint: 'Covers engine, UI clicks, and pneumatic wheel gun',
     rearViewLabel: 'Rear View',
     weatherModeLabel: 'Weather',
     weatherDry: 'Dry',
@@ -1197,7 +1239,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
     circuitModalTitle: 'SELECCIONAR CIRCUITO',
     circuits: {
       austria: {
-        name: 'RED BULL RING',
+        name: 'SPIELBERG',
         country: 'Austria',
         subtitle: 'Spielberg, Austria · 4.318 km · 10 Curvas',
         grandPrix: 'GRAN PREMIO DE AUSTRIA',
@@ -1215,7 +1257,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '4.309 km · 15 Curvas · 2 DRS',
       },
       hungaroring: {
-        name: 'HUNGARORING',
+        name: 'BUDAPEST',
         country: 'Hungría',
         subtitle: 'Mogyoród, Hungría · 4.381 km · 14 Curvas',
         grandPrix: 'GRAN PREMIO DE HUNGRÍA',
@@ -1278,7 +1320,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '5.891 km · 18 Curvas · 2 DRS',
       },
       mexico: {
-        name: 'HERMANOS RODRÍGUEZ',
+        name: 'CIUDAD DE MÉXICO',
         country: 'México',
         subtitle: 'Ciudad de México · 4.304 km · 17 Curvas',
         grandPrix: 'GRAN PREMIO DE MÉXICO',
@@ -1305,7 +1347,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '5.278 km · 14 Curvas · 2 DRS',
       },
       bahrain: {
-        name: 'BARÉIN',
+        name: 'SAKHIR',
         country: 'Baréin',
         subtitle: 'Sakhir · 5.412 km · 15 Curvas',
         grandPrix: 'GRAN PREMIO DE BARÉIN',
@@ -1332,7 +1374,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '6.003 km · 20 Curvas · 2 DRS',
       },
       canada: {
-        name: 'CANADÁ',
+        name: 'MONTREAL',
         country: 'Canadá',
         subtitle: 'Montreal · 4.361 km · 14 Curvas',
         grandPrix: 'GRAN PREMIO DE CANADÁ',
@@ -1350,7 +1392,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '4.259 km · 14 Curvas · 2 DRS',
       },
       singapore: {
-        name: 'SINGAPUR',
+        name: 'MARINA BAY',
         country: 'Singapur',
         subtitle: 'Marina Bay · 4.940 km · 19 Curvas',
         grandPrix: 'GRAN PREMIO DE SINGAPUR',
@@ -1368,7 +1410,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '5.543 km · 15 Curvas · 2 DRS',
       },
       hockenheim: {
-        name: 'HOCKENHEIMRING',
+        name: 'HOCKENHEIM',
         country: 'Alemania',
         subtitle: 'Hockenheim · 4.574 km · 17 Curvas',
         grandPrix: 'GRAN PREMIO DE ALEMANIA',
@@ -1377,7 +1419,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '4.574 km · 17 Curvas · 2 DRS',
       },
       paulRicard: {
-        name: 'PAUL RICARD',
+        name: 'LE CASTELLET',
         country: 'Francia',
         subtitle: 'Le Castellet · 5.842 km · 15 Curvas',
         grandPrix: 'GRAN PREMIO DE FRANCIA',
@@ -1422,6 +1464,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
     drsOpen: 'DRS ACTIVO',
     youLabel: 'TÚ',
     leaderLabel: 'LÍDER',
+    winnerBannerLabel: 'GANADOR',
     paused: 'CARRERA EN PAUSA',
     resume: 'Continuar',
     restartRace: 'Reiniciar Carrera',
@@ -1517,6 +1560,26 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
     drsModeLabel: 'Activación DRS',
     drsAuto: 'Automático',
     drsManual: 'Manual',
+    pitStopModeLabel: 'Parada en Boxes',
+    pitModeManual: 'Manual',
+    pitModeAuto: 'Automático',
+    pitConfirmTire: 'CONFIRMAR',
+    pitTapGreenHint: 'TOCA LA GOMA VERDE',
+    pitFastBonus: '¡PARADA RÁPIDA!',
+    pitRecordBonus: '¡PARADA RÉCORD!',
+    pitDoneLabel: 'LISTO',
+    settingsTabGraphics: 'Gráficos',
+    settingsTabControls: 'Controles',
+    settingsTabGameplay: 'Boxes / Juego',
+    settingsTabAudio: 'Audio',
+    settingsTabGeneral: 'General',
+    settingsResetDefaults: 'Restablecer valores',
+    settingsResetConfirm: '¿Confirmar?',
+    settingsResetDone: 'Valores restablecidos',
+    settingsVersionLabel: 'Versión',
+    pitModeAutoHint: 'Parada automática de 2.4s',
+    pitModeManualHint: 'Minijuego táctil con 4 gomas',
+    audioSfxHint: 'Controla motor, clics y pistola neumática',
     rearViewLabel: 'Retrovisor',
     weatherModeLabel: 'Clima',
     weatherDry: 'Seco',
@@ -1939,7 +2002,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
     circuitModalTitle: 'SELECIONAR CIRCUITO',
     circuits: {
       austria: {
-        name: 'RED BULL RING',
+        name: 'SPIELBERG',
         country: 'Áustria',
         subtitle: 'Spielberg, Áustria · 4.318 km · 10 Curvas',
         grandPrix: 'GRANDE PRÊMIO DA ÁUSTRIA',
@@ -1957,7 +2020,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '4.309 km · 15 Curvas · 2 DRS',
       },
       hungaroring: {
-        name: 'HUNGARORING',
+        name: 'BUDAPEST',
         country: 'Hungria',
         subtitle: 'Mogyoród, Hungria · 4.381 km · 14 Curvas',
         grandPrix: 'GRANDE PRÊMIO DA HUNGRIA',
@@ -2020,7 +2083,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '5.891 km · 18 Curvas · 2 DRS',
       },
       mexico: {
-        name: 'HERMANOS RODRÍGUEZ',
+        name: 'CIDADE DO MÉXICO',
         country: 'México',
         subtitle: 'Cidade do México · 4.304 km · 17 Curvas',
         grandPrix: 'GRANDE PRÊMIO DO MÉXICO',
@@ -2047,7 +2110,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '5.278 km · 14 Curvas · 2 DRS',
       },
       bahrain: {
-        name: 'BAHREIN',
+        name: 'SAKHIR',
         country: 'Bahrein',
         subtitle: 'Sakhir · 5.412 km · 15 Curvas',
         grandPrix: 'GRANDE PRÊMIO DO BAHREIN',
@@ -2074,7 +2137,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '6.003 km · 20 Curvas · 2 DRS',
       },
       canada: {
-        name: 'CANADÁ',
+        name: 'MONTREAL',
         country: 'Canadá',
         subtitle: 'Montreal · 4.361 km · 14 Curvas',
         grandPrix: 'GRANDE PRÊMIO DO CANADÁ',
@@ -2092,7 +2155,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '4.259 km · 14 Curvas · 2 DRS',
       },
       singapore: {
-        name: 'SINGAPURA',
+        name: 'MARINA BAY',
         country: 'Singapura',
         subtitle: 'Marina Bay · 4.940 km · 19 Curvas',
         grandPrix: 'GRANDE PRÊMIO DE SINGAPURA',
@@ -2110,7 +2173,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '5.543 km · 15 Curvas · 2 DRS',
       },
       hockenheim: {
-        name: 'HOCKENHEIMRING',
+        name: 'HOCKENHEIM',
         country: 'Alemanha',
         subtitle: 'Hockenheim · 4.574 km · 17 Curvas',
         grandPrix: 'GRANDE PRÊMIO DA ALEMANHA',
@@ -2119,7 +2182,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '4.574 km · 17 Curvas · 2 DRS',
       },
       paulRicard: {
-        name: 'PAUL RICARD',
+        name: 'LE CASTELLET',
         country: 'França',
         subtitle: 'Le Castellet · 5.842 km · 15 Curvas',
         grandPrix: 'GRANDE PRÊMIO DA FRANÇA',
@@ -2164,6 +2227,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
     drsOpen: 'DRS ATIVO',
     youLabel: 'VOCÊ',
     leaderLabel: 'LÍDER',
+    winnerBannerLabel: 'VENCEDOR',
     paused: 'CORRIDA PAUSADA',
     resume: 'Continuar',
     restartRace: 'Reiniciar Corrida',
@@ -2259,6 +2323,26 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
     drsModeLabel: 'Ativação DRS',
     drsAuto: 'Automático',
     drsManual: 'Manual',
+    pitStopModeLabel: 'Modo Pit Stop',
+    pitModeManual: 'Manual',
+    pitModeAuto: 'Automático',
+    pitConfirmTire: 'CONFIRMAR',
+    pitTapGreenHint: 'TOQUE NO PNEU VERDE',
+    pitFastBonus: 'PARADA RÁPIDA!',
+    pitRecordBonus: 'PARADA RECORDE!',
+    pitDoneLabel: 'PRONTO',
+    settingsTabGraphics: 'Gráficos',
+    settingsTabControls: 'Controles',
+    settingsTabGameplay: 'Box / Jogo',
+    settingsTabAudio: 'Áudio',
+    settingsTabGeneral: 'Geral',
+    settingsResetDefaults: 'Restaurar padrão',
+    settingsResetConfirm: 'Confirmar?',
+    settingsResetDone: 'Padrões restaurados',
+    settingsVersionLabel: 'Versão',
+    pitModeAutoHint: 'Parada automática de 2.4s',
+    pitModeManualHint: 'Minijogo tátil com 4 pneus',
+    audioSfxHint: 'Controla motor, cliques e pistola pneumática',
     rearViewLabel: 'Retrovisor',
     weatherModeLabel: 'Clima',
     weatherDry: 'Seco',
@@ -2681,7 +2765,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
     circuitModalTitle: 'SELEZIONA CIRCUITO',
     circuits: {
       austria: {
-        name: 'RED BULL RING',
+        name: 'SPIELBERG',
         country: 'Austria',
         subtitle: 'Spielberg, Austria · 4.318 km · 10 Curve',
         grandPrix: "GRAN PREMIO D'AUSTRIA",
@@ -2699,7 +2783,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '4.309 km · 15 Curve · 2 DRS',
       },
       hungaroring: {
-        name: 'HUNGARORING',
+        name: 'BUDAPEST',
         country: 'Ungheria',
         subtitle: 'Mogyoród, Ungheria · 4.381 km · 14 Curve',
         grandPrix: "GRAN PREMIO D'UNGHERIA",
@@ -2762,7 +2846,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '5.891 km · 18 Curve · 2 DRS',
       },
       mexico: {
-        name: 'HERMANOS RODRÍGUEZ',
+        name: 'CITTÀ DEL MESSICO',
         country: 'Messico',
         subtitle: 'Città del Messico · 4.304 km · 17 Curve',
         grandPrix: 'GRAN PREMIO DEL MESSICO',
@@ -2789,7 +2873,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '5.278 km · 14 Curve · 2 DRS',
       },
       bahrain: {
-        name: 'BAHREIN',
+        name: 'SAKHIR',
         country: 'Bahrein',
         subtitle: 'Sakhir · 5.412 km · 15 Curve',
         grandPrix: 'GRAN PREMIO DEL BAHREIN',
@@ -2816,7 +2900,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '6.003 km · 20 Curve · 2 DRS',
       },
       canada: {
-        name: 'CANADA',
+        name: 'MONTREAL',
         country: 'Canada',
         subtitle: 'Montréal · 4.361 km · 14 Curve',
         grandPrix: 'GRAN PREMIO DEL CANADA',
@@ -2834,7 +2918,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '4.259 km · 14 Curve · 2 DRS',
       },
       singapore: {
-        name: 'SINGAPORE',
+        name: 'MARINA BAY',
         country: 'Singapore',
         subtitle: 'Marina Bay · 4.940 km · 19 Curve',
         grandPrix: 'GRAN PREMIO DI SINGAPORE',
@@ -2852,7 +2936,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '5.543 km · 15 Curve · 2 DRS',
       },
       hockenheim: {
-        name: 'HOCKENHEIMRING',
+        name: 'HOCKENHEIM',
         country: 'Germania',
         subtitle: 'Hockenheim · 4.574 km · 17 Curve',
         grandPrix: 'GRAN PREMIO DI GERMANIA',
@@ -2861,7 +2945,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '4.574 km · 17 Curve · 2 DRS',
       },
       paulRicard: {
-        name: 'PAUL RICARD',
+        name: 'LE CASTELLET',
         country: 'Francia',
         subtitle: 'Le Castellet · 5.842 km · 15 Curve',
         grandPrix: 'GRAN PREMIO DI FRANCIA',
@@ -2906,6 +2990,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
     drsOpen: 'DRS APERTO',
     youLabel: 'TU',
     leaderLabel: 'LEADER',
+    winnerBannerLabel: 'VINCITORE',
     paused: 'GARA IN PAUSA',
     resume: 'Riprendi',
     restartRace: 'Ricomincia Gara',
@@ -3001,6 +3086,26 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
     drsModeLabel: 'Attivazione DRS',
     drsAuto: 'Automatico',
     drsManual: 'Manuale',
+    pitStopModeLabel: 'Modalità Pit Stop',
+    pitModeManual: 'Manuale',
+    pitModeAuto: 'Automatico',
+    pitConfirmTire: 'CONFERMA',
+    pitTapGreenHint: 'TOCCA LA GOMMA VERDE',
+    pitFastBonus: 'PIT RAPIDO!',
+    pitRecordBonus: 'PIT RECORD!',
+    pitDoneLabel: 'FATTO',
+    settingsTabGraphics: 'Grafica',
+    settingsTabControls: 'Controlli',
+    settingsTabGameplay: 'Box / Gioco',
+    settingsTabAudio: 'Audio',
+    settingsTabGeneral: 'Generale',
+    settingsResetDefaults: 'Ripristina valori',
+    settingsResetConfirm: 'Confermare?',
+    settingsResetDone: 'Valori ripristinati',
+    settingsVersionLabel: 'Versione',
+    pitModeAutoHint: 'Sosta automatica da 2.4s',
+    pitModeManualHint: 'Minigioco touch con 4 gomme',
+    audioSfxHint: 'Gestisce motore, clic e pistola pneumatica',
     rearViewLabel: 'Retrovisore',
     weatherModeLabel: 'Meteo',
     weatherDry: 'Asciutto',
@@ -3423,7 +3528,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
     circuitModalTitle: 'STRECKE WÄHLEN',
     circuits: {
       austria: {
-        name: 'RED BULL RING',
+        name: 'SPIELBERG',
         country: 'Österreich',
         subtitle: 'Spielberg, Österreich · 4.318 km · 10 Kurven',
         grandPrix: 'GROSSER PREIS VON ÖSTERREICH',
@@ -3441,7 +3546,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '4.309 km · 15 Kurven · 2 DRS',
       },
       hungaroring: {
-        name: 'HUNGARORING',
+        name: 'BUDAPEST',
         country: 'Ungarn',
         subtitle: 'Mogyoród, Ungarn · 4.381 km · 14 Kurven',
         grandPrix: 'GROSSER PREIS VON UNGARN',
@@ -3504,7 +3609,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '5.891 km · 18 Kurven · 2 DRS',
       },
       mexico: {
-        name: 'HERMANOS RODRÍGUEZ',
+        name: 'MEXIKO-STADT',
         country: 'Mexiko',
         subtitle: 'Mexiko-Stadt · 4.304 km · 17 Kurven',
         grandPrix: 'GROSSER PREIS VON MEXIKO',
@@ -3531,7 +3636,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '5.278 km · 14 Kurven · 2 DRS',
       },
       bahrain: {
-        name: 'BAHRAIN',
+        name: 'SAKHIR',
         country: 'Bahrain',
         subtitle: 'Sakhir · 5.412 km · 15 Kurven',
         grandPrix: 'GROSSER PREIS VON BAHRAIN',
@@ -3558,7 +3663,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '6.003 km · 20 Kurven · 2 DRS',
       },
       canada: {
-        name: 'KANADA',
+        name: 'MONTREAL',
         country: 'Kanada',
         subtitle: 'Montreal · 4.361 km · 14 Kurven',
         grandPrix: 'GROSSER PREIS VON KANADA',
@@ -3576,7 +3681,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '4.259 km · 14 Kurven · 2 DRS',
       },
       singapore: {
-        name: 'SINGAPUR',
+        name: 'MARINA BAY',
         country: 'Singapur',
         subtitle: 'Marina Bay · 4.940 km · 19 Kurven',
         grandPrix: 'GROSSER PREIS VON SINGAPUR',
@@ -3594,7 +3699,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '5.543 km · 15 Kurven · 2 DRS',
       },
       hockenheim: {
-        name: 'HOCKENHEIMRING',
+        name: 'HOCKENHEIM',
         country: 'Deutschland',
         subtitle: 'Hockenheim · 4.574 km · 17 Kurven',
         grandPrix: 'GROSSER PREIS VON DEUTSCHLAND',
@@ -3603,7 +3708,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '4.574 km · 17 Kurven · 2 DRS',
       },
       paulRicard: {
-        name: 'PAUL RICARD',
+        name: 'LE CASTELLET',
         country: 'Frankreich',
         subtitle: 'Le Castellet · 5.842 km · 15 Kurven',
         grandPrix: 'GROSSER PREIS VON FRANKREICH',
@@ -3648,6 +3753,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
     drsOpen: 'DRS AUF',
     youLabel: 'DU',
     leaderLabel: 'FÜHREND',
+    winnerBannerLabel: 'SIEGER',
     paused: 'RENNEN PAUSIERT',
     resume: 'Weiter',
     restartRace: 'Neustart',
@@ -3743,6 +3849,26 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
     drsModeLabel: 'DRS-Aktivierung',
     drsAuto: 'Automatisch',
     drsManual: 'Manuell',
+    pitStopModeLabel: 'Boxenstopp-Modus',
+    pitModeManual: 'Manuell',
+    pitModeAuto: 'Automatisch',
+    pitConfirmTire: 'BESTÄTIGEN',
+    pitTapGreenHint: 'GRÜNEN REIFEN TIPPEN',
+    pitFastBonus: 'SCHNELLER STOPP!',
+    pitRecordBonus: 'REKORDSTOPP!',
+    pitDoneLabel: 'FERTIG',
+    settingsTabGraphics: 'Grafik',
+    settingsTabControls: 'Steuerung',
+    settingsTabGameplay: 'Box / Spiel',
+    settingsTabAudio: 'Audio',
+    settingsTabGeneral: 'Allgemein',
+    settingsResetDefaults: 'Standardwerte',
+    settingsResetConfirm: 'Bestätigen?',
+    settingsResetDone: 'Standard wiederhergestellt',
+    settingsVersionLabel: 'Version',
+    pitModeAutoHint: 'Automatischer 2,4s-Stopp',
+    pitModeManualHint: 'Interaktives 4-Reifen-Minispiel',
+    audioSfxHint: 'Steuert Motor, Klicks und Schlagschrauber',
     rearViewLabel: 'Rückspiegel',
     weatherModeLabel: 'Wetter',
     weatherDry: 'Trocken',
@@ -4165,7 +4291,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
     circuitModalTitle: 'CHOISIR UN CIRCUIT',
     circuits: {
       austria: {
-        name: 'RED BULL RING',
+        name: 'SPIELBERG',
         country: 'Autriche',
         subtitle: 'Spielberg, Autriche · 4.318 km · 10 Virages',
         grandPrix: "GRAND PRIX D'AUTRICHE",
@@ -4183,7 +4309,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '4.309 km · 15 Virages · 2 DRS',
       },
       hungaroring: {
-        name: 'HUNGARORING',
+        name: 'BUDAPEST',
         country: 'Hongrie',
         subtitle: 'Mogyoród, Hongrie · 4.381 km · 14 Virages',
         grandPrix: 'GRAND PRIX DE HONGRIE',
@@ -4246,7 +4372,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '5.891 km · 18 Virages · 2 DRS',
       },
       mexico: {
-        name: 'HERMANOS RODRÍGUEZ',
+        name: 'MEXICO',
         country: 'Mexique',
         subtitle: 'Mexico · 4.304 km · 17 Virages',
         grandPrix: 'GRAND PRIX DU MEXIQUE',
@@ -4273,7 +4399,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '5.278 km · 14 Virages · 2 DRS',
       },
       bahrain: {
-        name: 'BAHREÏN',
+        name: 'SAKHIR',
         country: 'Bahreïn',
         subtitle: 'Sakhir · 5.412 km · 15 Virages',
         grandPrix: 'GRAND PRIX DE BAHREÏN',
@@ -4300,7 +4426,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '6.003 km · 20 Virages · 2 DRS',
       },
       canada: {
-        name: 'CANADA',
+        name: 'MONTREAL',
         country: 'Canada',
         subtitle: 'Montréal · 4.361 km · 14 Virages',
         grandPrix: 'GRAND PRIX DU CANADA',
@@ -4318,7 +4444,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '4.259 km · 14 Virages · 2 DRS',
       },
       singapore: {
-        name: 'SINGAPOUR',
+        name: 'MARINA BAY',
         country: 'Singapour',
         subtitle: 'Marina Bay · 4.940 km · 19 Virages',
         grandPrix: 'GRAND PRIX DE SINGAPOUR',
@@ -4336,7 +4462,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '5.543 km · 15 Virages · 2 DRS',
       },
       hockenheim: {
-        name: 'HOCKENHEIMRING',
+        name: 'HOCKENHEIM',
         country: 'Allemagne',
         subtitle: 'Hockenheim · 4.574 km · 17 Virages',
         grandPrix: "GRAND PRIX D'ALLEMAGNE",
@@ -4345,7 +4471,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
         stats: '4.574 km · 17 Virages · 2 DRS',
       },
       paulRicard: {
-        name: 'PAUL RICARD',
+        name: 'LE CASTELLET',
         country: 'France',
         subtitle: 'Le Castellet · 5.842 km · 15 Virages',
         grandPrix: 'GRAND PRIX DE FRANCE',
@@ -4390,6 +4516,7 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
     drsOpen: 'DRS ACTIF',
     youLabel: 'VOUS',
     leaderLabel: 'LEADER',
+    winnerBannerLabel: 'VAINQUEUR',
     paused: 'COURSE EN PAUSE',
     resume: 'Reprendre',
     restartRace: 'Recommencer',
@@ -4485,6 +4612,26 @@ export const TRANSLATIONS: Record<LanguageCode, TranslationDict> = {
     drsModeLabel: 'Activation DRS',
     drsAuto: 'Automatique',
     drsManual: 'Manuel',
+    pitStopModeLabel: 'Mode Arrêt Stand',
+    pitModeManual: 'Manuel',
+    pitModeAuto: 'Automatique',
+    pitConfirmTire: 'CONFIRMER',
+    pitTapGreenHint: 'TOUCHEZ LE PNEU VERT',
+    pitFastBonus: 'ARRÊT RAPIDE !',
+    pitRecordBonus: 'ARRÊT RECORD !',
+    pitDoneLabel: 'PRÊT',
+    settingsTabGraphics: 'Graphismes',
+    settingsTabControls: 'Contrôles',
+    settingsTabGameplay: 'Stand / Jeu',
+    settingsTabAudio: 'Audio',
+    settingsTabGeneral: 'Général',
+    settingsResetDefaults: 'Réinitialiser',
+    settingsResetConfirm: 'Confirmer ?',
+    settingsResetDone: 'Valeurs réinitialisées',
+    settingsVersionLabel: 'Version',
+    pitModeAutoHint: 'Arrêt automatique de 2,4s',
+    pitModeManualHint: 'Mini-jeu tactile à 4 pneus',
+    audioSfxHint: 'Gère moteur, clics et pistolet pneumatique',
     rearViewLabel: 'Rétroviseur',
     weatherModeLabel: 'Météo',
     weatherDry: 'Sec',
@@ -5001,18 +5148,20 @@ export const DEFAULT_GRAPHICS_CONFIG: GraphicsConfig = GRAPHICS_PRESET_DEFAULTS.
 
 const SIM_PHYSICS_BASE_VERSION = 3;
 const TCAM_OFFSET_BASE_VERSION = 1;
+const PIT_STOP_MODE_DEFAULT_VERSION = 1;
+const PIT_MODE_EXPLICIT_KEY = 'formula_reborn_pit_mode_explicit_v1';
 
-function clampSimNum(val: unknown, min: number, max: number, fallback: number, decimals: number): number {
-  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
-  const clamped = Math.max(min, Math.min(max, val));
-  const factor = Math.pow(10, decimals);
-  return Math.round(clamped * factor) / factor;
+export function markPitStopModeUserSet(): void {
+  try {
+    localStorage.setItem(PIT_MODE_EXPLICIT_KEY, '1');
+  } catch {
+    // Ignore storage quota errors
+  }
 }
 
-export function loadSavedSettings(): GameSettings {
-  const detectedLang = detectBrowserLanguage();
-  const defaults: GameSettings = {
-    language: detectedLang,
+export function getDefaultGameSettings(lang?: LanguageCode): GameSettings {
+  return {
+    language: lang ?? detectBrowserLanguage(),
     circuitId: 'melbourne',
     steeringMode: 'arrows',
     cameraMode: 'tcam',
@@ -5020,13 +5169,14 @@ export function loadSavedSettings(): GameSettings {
     cameraMotionEnabled: true,
     tiltSensitivity: 1.4,
     soundEnabled: true,
-    musicVolume: 0.75,
+    musicVolume: 1.0,
     racingLineEnabled: true,
     haloEnabled: true,
     aiLabelsEnabled: true,
     graphics: { ...DEFAULT_GRAPHICS_CONFIG },
     tireCompound: 'soft',
     drsMode: 'auto',
+    pitStopMode: 'auto',
     weatherMode: 'dry',
     aiDifficulty: 'medium',
     drivingMode: 'arcade',
@@ -5039,15 +5189,31 @@ export function loadSavedSettings(): GameSettings {
       fuelLoad: 'standard',
     },
   };
+}
+
+function clampSimNum(val: unknown, min: number, max: number, fallback: number, decimals: number): number {
+  if (typeof val !== 'number' || !Number.isFinite(val)) return fallback;
+  const clamped = Math.max(min, Math.min(max, val));
+  const factor = Math.pow(10, decimals);
+  return Math.round(clamped * factor) / factor;
+}
+
+export function loadSavedSettings(): GameSettings {
+  const detectedLang = detectBrowserLanguage();
+  const defaults = getDefaultGameSettings(detectedLang);
   try {
     const raw = localStorage.getItem(SETTINGS_STORAGE_KEY);
     if (!raw) return defaults;
     const parsed = JSON.parse(raw) as Partial<GameSettings> & {
       simPhysicsBaseVersion?: number;
       tcamBaseVersion?: number;
+      pitStopModeDefaultVersion?: number;
     };
     const hasMigratedSimBase = parsed.simPhysicsBaseVersion === SIM_PHYSICS_BASE_VERSION;
     const hasMigratedTcamBase = parsed.tcamBaseVersion === TCAM_OFFSET_BASE_VERSION;
+    const hasExplicitPitMode =
+      parsed.pitStopModeDefaultVersion === PIT_STOP_MODE_DEFAULT_VERSION ||
+      localStorage.getItem(PIT_MODE_EXPLICIT_KEY) === '1';
     const rawSetup = parsed.carSetup;
     return {
       language:
@@ -5134,6 +5300,12 @@ export function loadSavedSettings(): GameSettings {
         parsed.drsMode && ['auto', 'manual'].includes(parsed.drsMode)
           ? parsed.drsMode
           : defaults.drsMode,
+      pitStopMode:
+        hasExplicitPitMode &&
+        parsed.pitStopMode &&
+        ['manual', 'auto'].includes(parsed.pitStopMode)
+          ? parsed.pitStopMode
+          : defaults.pitStopMode,
       weatherMode:
         parsed.weatherMode && ['dry', 'rain', 'dynamic'].includes(parsed.weatherMode)
           ? parsed.weatherMode
@@ -5196,6 +5368,7 @@ export function saveSettingsToStorage(settings: GameSettings): void {
         ...settings,
         simPhysicsBaseVersion: SIM_PHYSICS_BASE_VERSION,
         tcamBaseVersion: TCAM_OFFSET_BASE_VERSION,
+        pitStopModeDefaultVersion: PIT_STOP_MODE_DEFAULT_VERSION,
       })
     );
   } catch {

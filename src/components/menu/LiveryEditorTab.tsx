@@ -20,6 +20,7 @@ import {
   Unlink2,
 } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import { isLockedNoseTipLayer } from '../../data/teams';
 import { drawSponsorLogo, SPONSOR_CATALOG, SponsorBrand } from '../../game/sponsors';
 import {
   LiveryFontId,
@@ -327,7 +328,8 @@ export function LiveryEditorTab({
   const padRef = useRef<HTMLDivElement | null>(null);
   const padDraggingRef = useRef(false);
 
-  const activeLayer = layers.find((l) => l.id === selectedLayerId) ?? null;
+  const editableLayers = layers.filter((l) => !isLockedNoseTipLayer(l));
+  const activeLayer = editableLayers.find((l) => l.id === selectedLayerId) ?? null;
 
   const getPlacement = (): CameraPlacementTarget => {
     const resolved = onResolvePlacement();
@@ -434,7 +436,7 @@ export function LiveryEditorTab({
   };
 
   const handleDuplicate = (id: string) => {
-    if (layers.length >= MAX_LAYERS) return;
+    if (isLockedNoseTipLayer({ id }) || layers.length >= MAX_LAYERS) return;
     const idx = layers.findIndex((l) => l.id === id);
     if (idx < 0) return;
     const src = layers[idx];
@@ -450,31 +452,42 @@ export function LiveryEditorTab({
   };
 
   const handleDelete = (id: string) => {
+    if (isLockedNoseTipLayer({ id })) return;
     const next = layers.filter((l) => l.id !== id);
     onCommitLayers(next);
     if (selectedLayerId === id) {
-      onSelectLayer(next[next.length - 1]?.id ?? null);
+      const nextEditable = next.filter((l) => !isLockedNoseTipLayer(l));
+      onSelectLayer(nextEditable[nextEditable.length - 1]?.id ?? null);
     }
   };
 
   const handleToggleVisible = (id: string) => {
+    if (isLockedNoseTipLayer({ id })) return;
     const next = layers.map((l) => (l.id === id ? { ...l, visible: !l.visible } : l));
     onCommitLayers(next);
   };
 
   const handleMoveOrder = (id: string, delta: -1 | 1) => {
-    const idx = layers.findIndex((l) => l.id === id);
-    const target = idx + delta;
-    if (idx < 0 || target < 0 || target >= layers.length) return;
+    if (isLockedNoseTipLayer({ id })) return;
+    const editableIndices = layers
+      .map((l, idx) => (isLockedNoseTipLayer(l) ? -1 : idx))
+      .filter((idx) => idx >= 0);
+    const pos = editableIndices.findIndex((idx) => layers[idx].id === id);
+    const targetPos = pos + delta;
+    if (pos < 0 || targetPos < 0 || targetPos >= editableIndices.length) return;
     const next = layers.slice();
-    const [item] = next.splice(idx, 1);
-    next.splice(target, 0, item);
+    const fromIdx = editableIndices[pos];
+    const toIdx = editableIndices[targetPos];
+    const tmp = next[fromIdx];
+    next[fromIdx] = next[toIdx];
+    next[toIdx] = tmp;
     onCommitLayers(next);
   };
 
   const handleClearAll = () => {
-    if (layers.length === 0) return;
-    onCommitLayers([]);
+    if (editableLayers.length === 0) return;
+    const lockedLayers = layers.filter(isLockedNoseTipLayer);
+    onCommitLayers(lockedLayers);
     onSelectLayer(null);
   };
 
@@ -542,7 +555,7 @@ export function LiveryEditorTab({
           <span className="inline-flex items-center gap-1 text-[10px] font-display font-bold text-white/60 tabular-nums">
             <Layers className="w-3 h-3 text-red-400" />
             <span>
-              {layers.length}/{MAX_LAYERS}
+              {editableLayers.length}/{MAX_LAYERS}
             </span>
           </span>
         </div>
@@ -550,11 +563,11 @@ export function LiveryEditorTab({
         <div className="grid grid-cols-2 gap-1.5">
           <button
             type="button"
-            disabled={layers.length === 0}
+            disabled={editableLayers.length === 0}
             onClick={handleClearAll}
             title="Eliminar todas las capas actuales (se puede deshacer)"
             className={`inline-flex items-center justify-center gap-1 px-2 py-1 rounded border text-[10px] font-semibold transition-colors ${
-              layers.length > 0
+              editableLayers.length > 0
                 ? 'bg-[#101724] hover:bg-red-600/30 border-white/15 hover:border-red-400/60 text-white'
                 : 'bg-white/5 border-white/5 text-white/25 cursor-default'
             }`}
@@ -1205,14 +1218,14 @@ export function LiveryEditorTab({
       )}
 
       {/* Layer Stack List */}
-      {layers.length > 0 && (
+      {editableLayers.length > 0 && (
         <div className="p-2 rounded-lg bg-[#182234] border border-white/10 flex flex-col gap-1">
           <div className="text-[9px] font-semibold uppercase tracking-wider text-white/55 px-0.5">
             Capas (arriba = frente)
           </div>
           <div className="flex flex-col gap-1 max-h-[155px] overflow-y-auto modal-scroll pr-0.5">
-            {[...layers].reverse().map((layer, revIdx) => {
-              const realIdx = layers.length - 1 - revIdx;
+            {[...editableLayers].reverse().map((layer, revIdx) => {
+              const realIdx = editableLayers.length - 1 - revIdx;
               const isSelected = layer.id === selectedLayerId;
               const zoneLabel = ZONE_OPTIONS.find((z) => z.id === layer.zone)?.label ?? layer.zone;
               return (
@@ -1244,7 +1257,7 @@ export function LiveryEditorTab({
                   </span>
                   <button
                     type="button"
-                    disabled={realIdx === layers.length - 1}
+                    disabled={realIdx === editableLayers.length - 1}
                     title="Subir capa"
                     onClick={(e) => {
                       e.stopPropagation();

@@ -12,6 +12,16 @@ interface TouchControlsProps {
   onSteerChange: (source: 'arrows' | 'wheel', value: number) => void;
 }
 
+const MAX_WHEEL_DEG = 95;
+const MAX_WHEEL_RAD = (MAX_WHEEL_DEG * Math.PI) / 180;
+const MIN_ANGLE_RADIUS_PX = 18;
+const INNER_DRAG_PX_PER_RAD = 52;
+const MAX_FRAME_DELTA_RAD = 0.65;
+const WHEEL_ROTATION_GAIN = 1.0;
+const STEER_DEADZONE_NORM = 0.045;
+const WHEEL_DRAG_SMOOTH_RATE = 26;
+const WHEEL_RETURN_SMOOTH_RATE = 13;
+
 export const TouchControls = memo(function TouchControls({
   steeringMode,
   inputRef,
@@ -19,9 +29,16 @@ export const TouchControls = memo(function TouchControls({
   steerResetToken,
   onSteerChange,
 }: TouchControlsProps) {
-  const [wheelAngleDeg, setWheelAngleDeg] = useState(0);
+  const [wheelGrabbed, setWheelGrabbed] = useState(false);
+  const wheelSvgRef = useRef<SVGSVGElement | null>(null);
   const wheelCenterRef = useRef<{ x: number; y: number } | null>(null);
   const wheelPointerIdRef = useRef<number | null>(null);
+  const wheelLastLocalRef = useRef<{ x: number; y: number; angle: number | null } | null>(null);
+  const wheelTargetRadRef = useRef(0);
+  const wheelCurrentRadRef = useRef(0);
+  const wheelRafRef = useRef<number | null>(null);
+  const wheelLastTickMsRef = useRef(0);
+  const wheelIsDraggingRef = useRef(false);
   const [throttleDown, setThrottleDown] = useState(false);
   const [brakeDown, setBrakeDown] = useState(false);
   const [leftDown, setLeftDown] = useState(false);
@@ -51,18 +68,91 @@ export const TouchControls = memo(function TouchControls({
     inputRef.current.brake = active;
   };
 
+  const applyWheelVisualAndSteer = (rad: number) => {
+    const clampedRad = Math.max(-MAX_WHEEL_RAD, Math.min(MAX_WHEEL_RAD, rad));
+    wheelCurrentRadRef.current = clampedRad;
+    if (wheelSvgRef.current) {
+      const deg = (clampedRad * 180) / Math.PI;
+      wheelSvgRef.current.style.transform = `rotate(${deg.toFixed(2)}deg)`;
+    }
+    const norm = clampedRad / MAX_WHEEL_RAD;
+    const absNorm = Math.abs(norm);
+    const activeNorm =
+      absNorm <= STEER_DEADZONE_NORM
+        ? 0
+        : (absNorm - STEER_DEADZONE_NORM) / (1 - STEER_DEADZONE_NORM);
+    const progressive = Math.sign(norm) * Math.pow(activeNorm, 1.12);
+    onSteerChange('wheel', progressive);
+  };
+
+  const stopWheelLoop = () => {
+    if (wheelRafRef.current !== null) {
+      cancelAnimationFrame(wheelRafRef.current);
+      wheelRafRef.current = null;
+    }
+  };
+
+  const startWheelLoop = () => {
+    if (wheelRafRef.current !== null) return;
+    wheelLastTickMsRef.current = performance.now();
+    const step = (now: number) => {
+      const dt = Math.min(0.05, Math.max(0.001, (now - wheelLastTickMsRef.current) / 1000));
+      wheelLastTickMsRef.current = now;
+
+      const target = wheelTargetRadRef.current;
+      const current = wheelCurrentRadRef.current;
+      const rate = wheelIsDraggingRef.current ? WHEEL_DRAG_SMOOTH_RATE : WHEEL_RETURN_SMOOTH_RATE;
+      const alpha = 1 - Math.exp(-rate * dt);
+      const next = current + (target - current) * alpha;
+      const remaining = Math.abs(target - next);
+
+      if (!wheelIsDraggingRef.current && target === 0 && remaining < 0.004) {
+        wheelRafRef.current = null;
+        applyWheelVisualAndSteer(0);
+        return;
+      }
+
+      if (wheelIsDraggingRef.current && remaining < 0.0015) {
+        applyWheelVisualAndSteer(target);
+      } else {
+        applyWheelVisualAndSteer(next);
+      }
+
+      wheelRafRef.current = requestAnimationFrame(step);
+    };
+    wheelRafRef.current = requestAnimationFrame(step);
+  };
+
+  const releaseWheelSmooth = () => {
+    wheelPointerIdRef.current = null;
+    wheelCenterRef.current = null;
+    wheelLastLocalRef.current = null;
+    wheelIsDraggingRef.current = false;
+    wheelTargetRadRef.current = 0;
+    setWheelGrabbed(false);
+    startWheelLoop();
+  };
+
+  const resetWheelImmediate = () => {
+    stopWheelLoop();
+    wheelPointerIdRef.current = null;
+    wheelCenterRef.current = null;
+    wheelLastLocalRef.current = null;
+    wheelIsDraggingRef.current = false;
+    wheelTargetRadRef.current = 0;
+    setWheelGrabbed(false);
+    applyWheelVisualAndSteer(0);
+  };
+
   // Safety cleanup: global window/document listeners & reset tokens ensure controls never stick
   useEffect(() => {
     const releaseSteering = () => {
       leftPointerIdRef.current = null;
       rightPointerIdRef.current = null;
-      wheelPointerIdRef.current = null;
-      wheelCenterRef.current = null;
       setLeftDown(false);
       setRightDown(false);
-      setWheelAngleDeg(0);
       onSteerChange('arrows', 0);
-      onSteerChange('wheel', 0);
+      resetWheelImmediate();
     };
 
     const releaseAll = () => {
@@ -95,10 +185,7 @@ export const TouchControls = memo(function TouchControls({
         setRightDown(false);
       }
       if (wheelPointerIdRef.current === e.pointerId) {
-        wheelPointerIdRef.current = null;
-        wheelCenterRef.current = null;
-        setWheelAngleDeg(0);
-        onSteerChange('wheel', 0);
+        releaseWheelSmooth();
       }
     };
 
@@ -129,8 +216,24 @@ export const TouchControls = memo(function TouchControls({
     };
   }, [inputRef, steeringMode, isCssRotated, steerResetToken, onSteerChange]);
 
+  const getWheelLocalCoords = (clientX: number, clientY: number) => {
+    const center = wheelCenterRef.current;
+    if (!center) return null;
+    if (isCssRotated) {
+      return {
+        x: clientY - center.y,
+        y: -(clientX - center.x),
+      };
+    }
+    return {
+      x: clientX - center.x,
+      y: clientY - center.y,
+    };
+  };
+
   const handleWheelPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     e.preventDefault();
+    if (wheelPointerIdRef.current !== null && wheelPointerIdRef.current !== e.pointerId) return;
     raceAudio.unlock();
     try {
       e.currentTarget.setPointerCapture(e.pointerId);
@@ -143,32 +246,73 @@ export const TouchControls = memo(function TouchControls({
       x: rect.left + rect.width / 2,
       y: rect.top + rect.height / 2,
     };
-    updateWheelFromPointer(e.clientX, e.clientY);
-  };
-
-  const updateWheelFromPointer = (clientX: number, clientY: number) => {
-    if (!wheelCenterRef.current) return;
-    const dx = isCssRotated
-      ? clientY - wheelCenterRef.current.y
-      : clientX - wheelCenterRef.current.x;
-    const raw = Math.max(-1, Math.min(1, dx / 52));
-    const progressive = Math.sign(raw) * Math.pow(Math.abs(raw), 1.15);
-    onSteerChange('wheel', progressive);
-    setWheelAngleDeg(progressive * 68);
+    const local = getWheelLocalCoords(e.clientX, e.clientY);
+    if (local) {
+      const dist = Math.hypot(local.x, local.y);
+      wheelLastLocalRef.current = {
+        x: local.x,
+        y: local.y,
+        angle: dist >= MIN_ANGLE_RADIUS_PX ? Math.atan2(local.y, local.x) : null,
+      };
+    } else {
+      wheelLastLocalRef.current = null;
+    }
+    // Anchor target at current visual angle so grabbing mid-return never snaps
+    wheelTargetRadRef.current = wheelCurrentRadRef.current;
+    wheelIsDraggingRef.current = true;
+    setWheelGrabbed(true);
+    startWheelLoop();
   };
 
   const handleWheelPointerMove = (e: React.PointerEvent<HTMLDivElement>) => {
     if (wheelPointerIdRef.current !== e.pointerId) return;
-    updateWheelFromPointer(e.clientX, e.clientY);
+    e.preventDefault();
+    const local = getWheelLocalCoords(e.clientX, e.clientY);
+    const prev = wheelLastLocalRef.current;
+    if (!local || !prev) return;
+
+    const prevDist = Math.hypot(prev.x, prev.y);
+    const currDist = Math.hypot(local.x, local.y);
+    let deltaRad = 0;
+
+    if (
+      currDist >= MIN_ANGLE_RADIUS_PX &&
+      prevDist >= MIN_ANGLE_RADIUS_PX &&
+      prev.angle !== null
+    ) {
+      const currAngle = Math.atan2(local.y, local.x);
+      let rawDelta = currAngle - prev.angle;
+      while (rawDelta > Math.PI) rawDelta -= Math.PI * 2;
+      while (rawDelta < -Math.PI) rawDelta += Math.PI * 2;
+      const clampedDelta = Math.max(-MAX_FRAME_DELTA_RAD, Math.min(MAX_FRAME_DELTA_RAD, rawDelta));
+      deltaRad = clampedDelta * WHEEL_ROTATION_GAIN;
+      wheelLastLocalRef.current = { x: local.x, y: local.y, angle: currAngle };
+    } else {
+      // Smooth relative horizontal drag through center so crossing halves never flips direction
+      const dx = local.x - prev.x;
+      const clampedDelta = Math.max(
+        -MAX_FRAME_DELTA_RAD,
+        Math.min(MAX_FRAME_DELTA_RAD, dx / INNER_DRAG_PX_PER_RAD)
+      );
+      deltaRad = clampedDelta;
+      wheelLastLocalRef.current = {
+        x: local.x,
+        y: local.y,
+        angle: currDist >= MIN_ANGLE_RADIUS_PX ? Math.atan2(local.y, local.x) : null,
+      };
+    }
+
+    wheelTargetRadRef.current = Math.max(
+      -MAX_WHEEL_RAD,
+      Math.min(MAX_WHEEL_RAD, wheelTargetRadRef.current + deltaRad)
+    );
+    startWheelLoop();
   };
 
   const handleWheelPointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
     releasePointerSafely(e.currentTarget, e.pointerId);
-    if (wheelPointerIdRef.current === null || wheelPointerIdRef.current === e.pointerId) {
-      wheelPointerIdRef.current = null;
-      wheelCenterRef.current = null;
-      onSteerChange('wheel', 0);
-      setWheelAngleDeg(0);
+    if (wheelPointerIdRef.current === e.pointerId) {
+      releaseWheelSmooth();
     }
   };
 
@@ -601,22 +745,48 @@ export const TouchControls = memo(function TouchControls({
             onLostPointerCapture={handleWheelPointerUp}
             onContextMenu={(e) => e.preventDefault()}
             style={{ touchAction: 'none', userSelect: 'none', WebkitUserSelect: 'none' }}
-            className="w-24 h-24 sm:w-28 sm:h-28 rounded-full bg-black/55 border-2 border-white/25 flex items-center justify-center touch-none select-none cursor-grab active:cursor-grabbing"
+            aria-label="Steering Wheel"
+            className="relative w-[124px] h-[112px] sm:w-[144px] sm:h-[130px] flex items-center justify-center touch-none select-none cursor-grab active:cursor-grabbing bg-transparent overflow-visible"
           >
             <svg
-              viewBox="0 0 120 120"
-              className="w-20 h-20 sm:w-24 sm:h-24 transition-transform duration-75"
-              style={{ transform: `rotate(${wheelAngleDeg}deg)` }}
+              ref={wheelSvgRef}
+              viewBox="0 0 140 100"
+              fill="none"
+              aria-hidden="true"
+              className="pointer-events-none w-[114px] h-[82px] sm:w-[132px] sm:h-[94px] overflow-visible"
+              style={{ transform: 'rotate(0deg)', transformOrigin: 'center center', willChange: 'transform' }}
             >
-              {/* F1 Yoke Steering Wheel Vector */}
-              <rect x="14" y="28" width="92" height="64" rx="18" fill="none" stroke="#e2e8f0" strokeWidth="8" />
-              <rect x="34" y="38" width="52" height="44" rx="6" fill="#1e293b" stroke="#64748b" strokeWidth="2" />
-              <rect x="44" y="45" width="32" height="16" rx="2" fill="#38bdf8" />
-              <circle cx="44" cy="70" r="4" fill="#ef4444" />
-              <circle cx="60" cy="70" r="4" fill="#facc15" />
-              <circle cx="76" cy="70" r="4" fill="#22c55e" />
-              {/* Center top stripe */}
-              <rect x="56" y="22" width="8" height="10" rx="2" fill="#ef4444" />
+              {/* Symmetric open-bottom semi-transparent dark F1 steering wheel body with reinforced upper-lateral flanges (mirrored around x=70) */}
+              <path
+                d="M70 21 H105 C117.5 21 124.5 28 126.5 40 L128.8 66 C129.5 73.5 126.5 78 121 78 C115.5 78 112.5 73.5 112.5 66 V46.75 C112.5 44.68 110.82 43 108.75 43 C106.68 43 105 44.68 105 46.75 V66.5 C105 70.2 102.2 72.5 98.5 72.5 H41.5 C37.8 72.5 35 70.2 35 66.5 V46.75 C35 44.68 33.32 43 31.25 43 C29.18 43 27.5 44.68 27.5 46.75 V66 C27.5 73.5 24.5 78 19 78 C13.5 78 10.5 73.5 11.2 66 L13.5 40 C15.5 28 22.5 21 35 21 Z"
+                fill="rgba(15, 18, 24, 0.72)"
+                stroke={wheelGrabbed ? 'rgba(255, 255, 255, 0.30)' : 'rgba(255, 255, 255, 0.16)'}
+                strokeWidth="1.05"
+                strokeLinejoin="round"
+              />
+
+              {/* Minimal top-dead-center red alignment marker */}
+              <rect x="66" y="14.5" width="8" height="11" rx="2" fill="#ef4444" />
+
+              {/* Central slate hub panel */}
+              <rect
+                x="43"
+                y="30"
+                width="54"
+                height="41"
+                rx="6"
+                fill="#1e293b"
+                stroke={wheelGrabbed ? '#94a3b8' : '#64748b'}
+                strokeWidth="2.2"
+              />
+
+              {/* Simple bright cyan central screen */}
+              <rect x="53" y="36.5" width="34" height="15.5" rx="2.2" fill="#38bdf8" />
+
+              {/* Three simple colored indicator dots */}
+              <circle cx="54" cy="61.5" r="3.9" fill="#ef4444" />
+              <circle cx="70" cy="61.5" r="3.9" fill="#facc15" />
+              <circle cx="86" cy="61.5" r="3.9" fill="#22c55e" />
             </svg>
           </div>
         )}

@@ -53,8 +53,8 @@ import { ProfileScreen } from './components/menu/ProfileScreen';
 import { SettingsScreen } from './components/menu/SettingsScreen';
 import { SimpleRaceScreen } from './components/menu/SimpleRaceScreen';
 import { PodiumScreen } from './components/PodiumScreen';
-import { formatLapTime, RaceHud } from './components/RaceHud';
-import { ControlInputState, RaceViewport } from './components/RaceViewport';
+import { formatLapTime, RaceHud, StartLightsSyncTarget } from './components/RaceHud';
+import { ControlInputState, ManualPitControl, RaceViewport } from './components/RaceViewport';
 import { SceneErrorBoundary } from './components/SceneErrorBoundary';
 import { SettingsModal } from './components/SettingsModal';
 import { SetupModal } from './components/SetupModal';
@@ -68,11 +68,15 @@ import {
 } from './data/careerProgression';
 import { CIRCUIT_COUNTRY_CODE, normalizeCountryCode } from './data/countries';
 import {
+  applyProfileUpdate,
   clearProfileStats,
+  getPlayerFullName,
   loadPlayerProfile,
+  PlayerProfileUpdatePartial,
   recordPolePosition,
   recordRaceStats,
   savePlayerProfile,
+  toCareerCustomDriver,
 } from './data/profile';
 import {
   createInitialRdState,
@@ -109,6 +113,7 @@ import {
 import {
   DEFAULT_TEAMS,
   getDefaultLiveryLayers,
+  isLockedNoseTipLayer,
   loadSavedTeams,
   loadSelectedTeamIndex,
   resetTeamsInStorage,
@@ -149,6 +154,7 @@ import {
   LapCount,
   LiveryLayer,
   MenuTabId,
+  PitTireCorner,
   PlayerProfile,
   ProfileStatsScope,
   QualifyingResultEntry,
@@ -168,6 +174,7 @@ const INITIAL_TELEMETRY: RaceTelemetry = {
   phase: 'countdown',
   lightsCount: 0,
   launchStatus: 'none',
+  aiWinner: null,
   position: 14,
   totalCars: 20,
   lap: 1,
@@ -212,30 +219,26 @@ export default function App() {
     loadChampionshipState()
   );
   const [playerProfile, setPlayerProfile] = useState<PlayerProfile>(() => loadPlayerProfile());
-  const careerRef = useRef(career);
-  careerRef.current = career;
+  const unifiedCareerDriver = useMemo(
+    () => toCareerCustomDriver(playerProfile),
+    [playerProfile]
+  );
+  const effectiveCareer = useMemo(
+    () => ({ ...career, customDriver: unifiedCareerDriver }),
+    [career, unifiedCareerDriver]
+  );
+  const careerRef = useRef(effectiveCareer);
+  careerRef.current = effectiveCareer;
   const championshipRef = useRef(championship);
   championshipRef.current = championship;
 
-  const handleUpdateProfile = useCallback(
-    (partial: { name?: string; flagCode?: string; avatarDataUrl?: string | null }) => {
-      setPlayerProfile((prev) => {
-        const next: PlayerProfile = {
-          ...prev,
-          ...(typeof partial.name === 'string' ? { name: partial.name.slice(0, 24) } : {}),
-          ...(typeof partial.flagCode === 'string'
-            ? { flagCode: normalizeCountryCode(partial.flagCode) }
-            : {}),
-          ...(partial.avatarDataUrl !== undefined
-            ? { avatarDataUrl: partial.avatarDataUrl }
-            : {}),
-        };
-        savePlayerProfile(next);
-        return next;
-      });
-    },
-    []
-  );
+  const handleUpdateProfile = useCallback((partial: PlayerProfileUpdatePartial) => {
+    setPlayerProfile((prev) => {
+      const next = applyProfileUpdate(prev, partial);
+      savePlayerProfile(next);
+      return next;
+    });
+  }, []);
 
   const handleClearProfileStats = useCallback((scope: ProfileStatsScope) => {
     setPlayerProfile((prev) => {
@@ -247,12 +250,13 @@ export default function App() {
 
   const [activeMenuTab, setActiveMenuTab] = useState<MenuTabId | null>(null);
   const [liveryEditorActive, setLiveryEditorActive] = useState(false);
+  const [garagePanelCollapsed, setGaragePanelCollapsed] = useState(false);
   const [isLanRaceActive, setIsLanRaceActive] = useState(false);
   const isLanRaceActiveRef = useRef(false);
   isLanRaceActiveRef.current = isLanRaceActive;
   const startLanRaceRef = useRef<((room: LanRoomSnapshot) => void) | null>(null);
   const lan = useLanSession({
-    playerName: playerProfile.name.trim() || 'PILOTO',
+    playerName: getPlayerFullName(playerProfile) || 'PILOTO',
     flagCode: playerProfile.flagCode,
     defaultCompound: settings.tireCompound,
     onRaceStartFromHost: (roomSnapshot) => {
@@ -294,9 +298,20 @@ export default function App() {
   const handleResolvePlacement = useCallback((): CameraPlacementTarget => {
     return placementResolverRef.current?.() ?? { zone: 'right', x: 0.48, y: 0.7 };
   }, []);
+  const returningFromRaceRef = useRef(false);
+  const launchingSessionRef = useRef(false);
+  const [isLaunchingSession, setIsLaunchingSession] = useState(false);
+  const [readyToMountRaceKey, setReadyToMountRaceKey] = useState(-1);
+  const handleCloseMenuTab = useCallback(() => {
+    setLiveryEditorActive(false);
+    setGaragePanelCollapsed(false);
+    setCameraPanMode(false);
+    setActiveMenuTab((prev) => (prev === null ? prev : null));
+  }, []);
   useEffect(() => {
     if (activeMenuTab !== 'garage') {
       setLiveryEditorActive(false);
+      setGaragePanelCollapsed(false);
       setCameraPanMode(false);
     }
   }, [activeMenuTab]);
@@ -304,6 +319,14 @@ export default function App() {
   const activeRaceModeRef = useRef<ActiveRaceMode>('simple');
   const activeRaceCircuitRef = useRef<CircuitId>(settings.circuitId);
   const skipFormationRef = useRef<(() => void) | null>(null);
+  const startLightsSyncRef = useRef<StartLightsSyncTarget | null>(null);
+  const startFromPresentationRef = useRef<(() => boolean) | null>(null);
+  const syncPreRaceCompoundRef = useRef<((compound: TireCompoundId) => void) | null>(null);
+  const deferredStartRafRef = useRef(0);
+  const pendingPreRaceTireRafRef = useRef(0);
+  const tirePointerGuardRef = useRef(0);
+  const setupPointerGuardRef = useRef(0);
+  const startPointerGuardRef = useRef(0);
   const handleSkipFormation = useCallback(() => {
     skipFormationRef.current?.();
   }, []);
@@ -324,10 +347,8 @@ export default function App() {
   const [screen, setScreen] = useState<GameScreen>('intro');
   const [raceSeed, setRaceSeed] = useState(1);
   const [viewportKey, setViewportKey] = useState(1);
-  const [loadingProgress, setLoadingProgress] = useState(0);
   const [raceSceneReady, setRaceSceneReady] = useState(false);
   const raceSceneReadyRef = useRef(false);
-  const [sceneError, setSceneError] = useState<string | null>(null);
   const [paused, setPaused] = useState(false);
   const [showTcamEditor, setShowTcamEditor] = useState(false);
   const [showPhotoMode, setShowPhotoMode] = useState(false);
@@ -392,10 +413,20 @@ export default function App() {
     () => settings.tireCompound
   );
   const pendingPitCompoundRef = useRef<TireCompoundId>(settings.tireCompound);
+  const manualPitControlRef = useRef<ManualPitControl | null>(null);
+  const [manualPitPhase, setManualPitPhase] = useState<'select' | 'changing' | 'done'>('select');
+  const [manualPitChanged, setManualPitChanged] = useState<PitTireCorner[]>([]);
+  const [manualPitActiveTire, setManualPitActiveTire] = useState<PitTireCorner | null>(null);
+  const [manualPitDoneMs, setManualPitDoneMs] = useState<number | null>(null);
+  const manualPitChangedRef = useRef<PitTireCorner[]>([]);
+  const manualPitActiveTireRef = useRef<PitTireCorner | null>(null);
+  const manualPitDoneMsRef = useRef<number | null>(null);
+  const manualPitPhaseRef = useRef<'select' | 'changing' | 'done'>('select');
+  const lastManualPitMsRef = useRef<number | null>(null);
   const raceStartingCompoundRef = useRef<TireCompoundId>(settings.tireCompound);
-  const [rearViewActive, setRearViewActive] = useState(false);
   const rearViewActiveRef = useRef(false);
   const rearViewPointerRef = useRef<number | null>(null);
+  const rearViewBtnRef = useRef<HTMLButtonElement | null>(null);
 
   const tiltRawTargetRef = useRef(0);
   const tiltSmoothedRef = useRef(0);
@@ -504,7 +535,10 @@ export default function App() {
     (settings.carSetup.brakeBalance ?? 'balanced') !== 'balanced' ||
     (settings.carSetup.fuelLoad ?? 'standard') !== 'standard';
 
-  const careerTeams = useMemo(() => buildCareerTeams(teams, career), [teams, career]);
+  const careerTeams = useMemo(
+    () => buildCareerTeams(teams, effectiveCareer),
+    [teams, effectiveCareer]
+  );
   const activeCareerTeamIdx = useMemo(
     () => (career.phase === 'trial' ? getWorstTeamIndex(teams) : career.teamIndex),
     [career.phase, career.teamIndex, teams]
@@ -707,6 +741,95 @@ export default function App() {
     updateSettings({ tcamOffset: { height: 0, depth: 0, pitch: 0 } });
   }, [updateSettings]);
 
+  const resetManualPitState = useCallback(() => {
+    manualPitPhaseRef.current = 'select';
+    manualPitChangedRef.current = [];
+    manualPitActiveTireRef.current = null;
+    manualPitDoneMsRef.current = null;
+    setManualPitPhase('select');
+    setManualPitChanged([]);
+    setManualPitActiveTire(null);
+    setManualPitDoneMs(null);
+    manualPitControlRef.current?.reset();
+  }, []);
+
+  const handleConfirmManualPit = useCallback(() => {
+    const corners: PitTireCorner[] = ['fl', 'fr', 'rl', 'rr'];
+    const first = corners[Math.floor(Math.random() * corners.length)];
+    manualPitPhaseRef.current = 'changing';
+    manualPitChangedRef.current = [];
+    manualPitDoneMsRef.current = null;
+    manualPitActiveTireRef.current = first;
+    setManualPitChanged([]);
+    setManualPitDoneMs(null);
+    setManualPitActiveTire(first);
+    setManualPitPhase('changing');
+  }, []);
+
+  useEffect(() => {
+    if (
+      screen !== 'racing' ||
+      telemetry.pitState !== 'servicing' ||
+      (settings.pitStopMode ?? 'auto') !== 'manual'
+    ) {
+      resetManualPitState();
+    } else if (manualPitPhaseRef.current === 'select') {
+      handleConfirmManualPit();
+    }
+  }, [
+    screen,
+    telemetry.pitState,
+    settings.pitStopMode,
+    resetManualPitState,
+    handleConfirmManualPit,
+  ]);
+
+  const handleManualPitTireClick = useCallback((corner: PitTireCorner) => {
+    if (
+      manualPitActiveTireRef.current !== corner ||
+      manualPitChangedRef.current.includes(corner) ||
+      manualPitDoneMsRef.current !== null
+    ) {
+      return;
+    }
+    const nextChanged = [...manualPitChangedRef.current, corner];
+    manualPitChangedRef.current = nextChanged;
+    manualPitControlRef.current?.addGunTimeSec(0.32);
+
+    const remaining: PitTireCorner[] = (['fl', 'fr', 'rl', 'rr'] as PitTireCorner[]).filter(
+      (c) => !nextChanged.includes(c)
+    );
+
+    if (remaining.length === 0) {
+      const finalMs = manualPitControlRef.current?.completeStop() ?? telemetry.pitTimerMs;
+      lastManualPitMsRef.current = finalMs;
+      manualPitPhaseRef.current = 'done';
+      manualPitChangedRef.current = [];
+      manualPitDoneMsRef.current = null;
+      manualPitActiveTireRef.current = null;
+      setManualPitChanged([]);
+      setManualPitDoneMs(null);
+      setManualPitActiveTire(null);
+      setManualPitPhase('done');
+      setTelemetry((prev) =>
+        prev.pitState === 'servicing'
+          ? {
+              ...prev,
+              pitState: 'released',
+              pitTimerMs: finalMs,
+              tireWearPct: 0,
+              activeCompound: pendingPitCompoundRef.current,
+            }
+          : prev
+      );
+    } else {
+      const nextRandom = remaining[Math.floor(Math.random() * remaining.length)];
+      manualPitActiveTireRef.current = nextRandom;
+      setManualPitChanged(nextChanged);
+      setManualPitActiveTire(nextRandom);
+    }
+  }, [telemetry.pitTimerMs]);
+
   const handleSelectPitCompound = useCallback((compound: TireCompoundId) => {
     pendingPitCompoundRef.current = compound;
     setPendingPitCompound(compound);
@@ -736,8 +859,13 @@ export default function App() {
   }, []);
 
   const setRearView = useCallback((active: boolean) => {
+    if (rearViewActiveRef.current === active) return;
     rearViewActiveRef.current = active;
-    setRearViewActive(active);
+    const btn = rearViewBtnRef.current;
+    if (btn) {
+      btn.setAttribute('aria-pressed', active ? 'true' : 'false');
+      btn.dataset.active = active ? 'true' : 'false';
+    }
   }, []);
 
   const handleRearViewPointerDown = useCallback(
@@ -817,6 +945,18 @@ export default function App() {
   const currentActiveLayers = currentActiveTeam?.liveryLayers ?? [];
   activeTeamLayersRef.current = currentActiveLayers;
 
+  const getTopEditableLayerId = (layers: LiveryLayer[]): string | null => {
+    for (let i = layers.length - 1; i >= 0; i--) {
+      if (!isLockedNoseTipLayer(layers[i])) return layers[i].id;
+    }
+    return null;
+  };
+
+  const handleSelectLiveryLayer = useCallback((id: string | null) => {
+    if (id && isLockedNoseTipLayer({ id })) return;
+    setSelectedLiveryLayerId(id);
+  }, []);
+
   useEffect(() => {
     const teamId = currentActiveTeam?.id ?? null;
     if (prevLiveryTeamIdRef.current !== teamId) {
@@ -824,14 +964,19 @@ export default function App() {
       setLiveryHistory({ past: [], future: [] });
       liveryCoalesceRef.current = { key: '', ts: 0 };
       const layers = currentActiveTeam?.liveryLayers ?? [];
-      setSelectedLiveryLayerId(layers[layers.length - 1]?.id ?? null);
+      setSelectedLiveryLayerId(getTopEditableLayerId(layers));
       return;
     }
     const layers = currentActiveTeam?.liveryLayers ?? [];
-    if (selectedLiveryLayerId && !layers.some((l) => l.id === selectedLiveryLayerId)) {
-      setSelectedLiveryLayerId(layers[layers.length - 1]?.id ?? null);
-    } else if (!selectedLiveryLayerId && layers.length > 0) {
-      setSelectedLiveryLayerId(layers[layers.length - 1].id);
+    const nextTopEditableId = getTopEditableLayerId(layers);
+    if (
+      selectedLiveryLayerId &&
+      (isLockedNoseTipLayer({ id: selectedLiveryLayerId }) ||
+        !layers.some((l) => l.id === selectedLiveryLayerId))
+    ) {
+      setSelectedLiveryLayerId(nextTopEditableId);
+    } else if (!selectedLiveryLayerId && nextTopEditableId) {
+      setSelectedLiveryLayerId(nextTopEditableId);
     }
   }, [currentActiveTeam?.id, currentActiveTeam?.liveryLayers, selectedLiveryLayerId]);
 
@@ -871,6 +1016,7 @@ export default function App() {
     ) => {
       const teamIdx = activeTeamIdxRef.current;
       const prevLayers = activeTeamLayersRef.current;
+      if (isLockedNoseTipLayer({ id: layerId })) return;
       if (!prevLayers.some((l) => l.id === layerId)) return;
 
       const now = Date.now();
@@ -945,7 +1091,7 @@ export default function App() {
         past: [...h.past.slice(-(MAX_LIVERY_HISTORY - 1)), prevLayers],
         future: [],
       }));
-      setSelectedLiveryLayerId(defaultLayers[defaultLayers.length - 1]?.id ?? null);
+      setSelectedLiveryLayerId(getTopEditableLayerId(defaultLayers));
     }
     setTeams((prev) => {
       const next = prev.map((tm, idx) =>
@@ -1020,7 +1166,7 @@ export default function App() {
     activeTeamLayersRef.current = activeLayers;
     liveryCoalesceRef.current = { key: '', ts: 0 };
     setLiveryHistory({ past: [], future: [] });
-    setSelectedLiveryLayerId(activeLayers[activeLayers.length - 1]?.id ?? null);
+    setSelectedLiveryLayerId(getTopEditableLayerId(activeLayers));
     setTeams(reset);
   };
 
@@ -1218,9 +1364,9 @@ export default function App() {
 
   // Sync race audio strictly to active mounted race state
   useEffect(() => {
-    const canPlayAudio = screen === 'racing' && raceSceneReady && !paused && !sceneError;
+    const canPlayAudio = screen === 'racing' && raceSceneReady && !paused;
     raceAudio.setRaceActive(canPlayAudio);
-  }, [screen, raceSceneReady, paused, sceneError]);
+  }, [screen, raceSceneReady, paused]);
 
   // Sync atmospheric menu music strictly to menu/garage screens, sound setting & music volume
   useEffect(() => {
@@ -1267,7 +1413,11 @@ export default function App() {
         return;
       }
 
-      uiSound.playClick();
+      try {
+        uiSound.playClick();
+      } catch {
+        // Never block interaction on click SFX failures
+      }
     };
 
     window.addEventListener('pointerdown', onGlobalUiPointerDown, {
@@ -1378,14 +1528,18 @@ export default function App() {
     syncCentralSteerTarget,
   ]);
 
+  const handleRaceLoadProgress = useCallback((_pct: number) => {}, []);
+
   const handleRaceSceneReady = useCallback(() => {
+    if (screenRef.current === 'garage' || screenRef.current === 'intro') return;
+    if (raceSceneReadyRef.current) return;
     raceSceneReadyRef.current = true;
     setRaceSceneReady(true);
   }, []);
 
   const handleRaceSceneError = useCallback((message: string) => {
     raceAudio.setRaceActive(false);
-    setSceneError(message || 'WebGL Error');
+    console.warn('[RaceLoad] Scene warning:', message);
   }, []);
 
   const handlePreRaceWeather = useCallback(
@@ -1400,20 +1554,117 @@ export default function App() {
     []
   );
 
+  const handleSelectStartingTire = useCallback((compoundId: TireCompoundId) => {
+    raceStartingCompoundRef.current = compoundId;
+    pendingPitCompoundRef.current = compoundId;
+    setPendingPitCompound((prev) => (prev === compoundId ? prev : compoundId));
+    setSettings((prev) =>
+      prev.tireCompound === compoundId ? prev : { ...prev, tireCompound: compoundId }
+    );
+    if (pendingPreRaceTireRafRef.current) {
+      cancelAnimationFrame(pendingPreRaceTireRafRef.current);
+      pendingPreRaceTireRafRef.current = 0;
+    }
+    pendingPreRaceTireRafRef.current = requestAnimationFrame(() => {
+      pendingPreRaceTireRafRef.current = 0;
+      setSettings((current) => {
+        try {
+          saveSettingsToStorage(current);
+        } catch {
+          // Ignore storage restrictions
+        }
+        return current;
+      });
+      syncPreRaceCompoundRef.current?.(compoundId);
+    });
+  }, []);
+
   const handleContinueFromIntro = useCallback(() => {
-    if (
-      screenRef.current !== 'loading' ||
-      !raceSceneReadyRef.current ||
-      sceneError ||
-      showSetupModalRef.current
-    ) {
+    if (screenRef.current !== 'loading' || !raceSceneReadyRef.current || showSetupModalRef.current) {
       return;
     }
-    raceStartingCompoundRef.current = settings.tireCompound;
-    void tryEnterImmersiveMobile();
-    raceAudio.unlock();
+    if (pendingPreRaceTireRafRef.current) {
+      cancelAnimationFrame(pendingPreRaceTireRafRef.current);
+      pendingPreRaceTireRafRef.current = 0;
+    }
+    const startCompound = raceStartingCompoundRef.current;
+    pendingPitCompoundRef.current = startCompound;
+    setPendingPitCompound((prev) => (prev === startCompound ? prev : startCompound));
+    const isSoloHotlap = sessionType !== 'race';
+    const useFormation =
+      !isSoloHotlap &&
+      (activeRaceMode === 'career' || activeRaceMode === 'championship');
+    const nextPhase = isSoloHotlap ? 'racing' : useFormation ? 'formation' : 'countdown';
+    let handled = false;
+    try {
+      handled = startFromPresentationRef.current?.() ?? false;
+      if (!handled) {
+        startLightsSyncRef.current?.update(
+          nextPhase === 'countdown',
+          0,
+          nextPhase === 'countdown' ? performance.now() : 0
+        );
+      }
+    } catch (err) {
+      console.warn('[RaceStart] Immediate presentation -> grid start warning:', err);
+    }
+    setTelemetry((prev) => ({
+      ...prev,
+      phase: nextPhase,
+      lightsCount: isSoloHotlap ? -1 : 0,
+      launchStatus: 'none',
+      speedKph: isSoloHotlap ? prev.speedKph : 0,
+      gear: isSoloHotlap ? 6 : 1,
+      activeCompound: startCompound,
+      tireWearPct: 0,
+    }));
+    // Hide presentation and activate grid in the same tick; defer tire/storage/audio/fullscreen to next rAF
+    screenRef.current = 'racing';
     setScreen('racing');
-  }, [sceneError, settings.tireCompound, tryEnterImmersiveMobile]);
+    if (deferredStartRafRef.current) {
+      cancelAnimationFrame(deferredStartRafRef.current);
+      deferredStartRafRef.current = 0;
+    }
+    deferredStartRafRef.current = requestAnimationFrame(() => {
+      deferredStartRafRef.current = 0;
+      if (screenRef.current !== 'racing') return;
+      try {
+        syncPreRaceCompoundRef.current?.(startCompound);
+      } catch {
+        // Ignore compound sync failures
+      }
+      if (!handled) {
+        try {
+          raceAudio.setRaceActive(!pausedRef.current);
+          raceAudio.unlock();
+        } catch {
+          // Ignore audio unlock failures
+        }
+      }
+      setSettings((current) => {
+        try {
+          saveSettingsToStorage(current);
+        } catch {
+          // Ignore storage restrictions
+        }
+        return current;
+      });
+      void tryEnterImmersiveMobile();
+    });
+  }, [activeRaceMode, sessionType, tryEnterImmersiveMobile]);
+
+  useEffect(() => {
+    return () => {
+      if (deferredStartRafRef.current) {
+        cancelAnimationFrame(deferredStartRafRef.current);
+        deferredStartRafRef.current = 0;
+      }
+      if (pendingPreRaceTireRafRef.current) {
+        cancelAnimationFrame(pendingPreRaceTireRafRef.current);
+        pendingPreRaceTireRafRef.current = 0;
+      }
+    };
+  }, []);
 
   const launchSession = (
     nextSessionType: RaceSessionType,
@@ -1425,6 +1676,9 @@ export default function App() {
     overrideDriverIdx?: 0 | 1,
     gridOrder?: string[]
   ) => {
+    if (launchingSessionRef.current || screenRef.current === 'loading') return;
+    launchingSessionRef.current = true;
+    setIsLaunchingSession(true);
     raceAudio.setRaceActive(false);
     menuMusic.stop();
     void tryEnterImmersiveMobile();
@@ -1452,7 +1706,6 @@ export default function App() {
 
     raceSceneReadyRef.current = false;
     setRaceSceneReady(false);
-    setSceneError(null);
     setPaused(false);
     setFinalStandings([]);
     raceStartingCompoundRef.current = settings.tireCompound;
@@ -1502,29 +1755,19 @@ export default function App() {
       isRaining: initWet,
     });
     setViewportKey((k) => k + 1);
-    setLoadingProgress(8);
     setScreen('loading');
   };
 
-  // Career handlers (Custom Driver -> Barcelona Trial -> Initial 2 Offers -> Objectives/Rating -> Mid/End-Season Offers)
-  const handleUpdateCustomDriver = (partial: Partial<CareerCustomDriver>) => {
-    setCareer((prev) => {
-      const nextDriver: CareerCustomDriver = {
-        ...prev.customDriver,
-        ...partial,
-      };
-      const next: CareerState = {
-        ...prev,
-        driverIndex: 0,
-        customDriver: nextDriver,
-      };
-      saveCareerState(next);
-      return next;
-    });
-  };
+  // Career handlers (Unified PlayerProfile -> Barcelona Trial -> Initial 2 Offers -> Objectives/Rating -> Mid/End-Season Offers)
+  const handleUpdateCustomDriver = useCallback(
+    (partial: Partial<CareerCustomDriver>) => {
+      handleUpdateProfile(partial);
+    },
+    [handleUpdateProfile]
+  );
 
   const handleRunBarcelonaTrial = () => {
-    if (!isCareerCustomDriverValid(career.customDriver)) return;
+    if (!isCareerCustomDriverValid(unifiedCareerDriver)) return;
     const worstIdx = getWorstTeamIndex(teams);
     setPendingRaceConfig(null);
     setTrialResultMs(null);
@@ -1694,7 +1937,10 @@ export default function App() {
   };
 
   const handleResetCareer = () => {
-    const fresh = createInitialCareerState(teams, 0);
+    const fresh: CareerState = {
+      ...createInitialCareerState(teams, 0),
+      customDriver: toCareerCustomDriver(playerProfile),
+    };
     setCareer(fresh);
     saveCareerState(fresh);
   };
@@ -1737,9 +1983,10 @@ export default function App() {
   const handleFillOfficialChampTracks = () => {
     setChampionship((prev) => {
       const target = getChampionshipTargetCount(prev.format);
+      const selected = OFFICIAL_CIRCUIT_ORDER.slice(0, target);
       const next = {
         ...prev,
-        selectedCircuits: OFFICIAL_CIRCUIT_ORDER.slice(0, target),
+        selectedCircuits: selected,
       };
       saveChampionshipState(next);
       return next;
@@ -1823,25 +2070,6 @@ export default function App() {
       return next;
     });
   };
-
-  useEffect(() => {
-    if (screen !== 'loading' || sceneError) return;
-    const start = performance.now();
-    const duration = 1200;
-    let raf = 0;
-
-    const step = (now: number) => {
-      const rawProgress = Math.min(100, ((now - start) / duration) * 100);
-      const ready = raceSceneReadyRef.current;
-      const displayProgress = ready ? 100 : Math.min(92, rawProgress);
-      setLoadingProgress(displayProgress);
-      if (!ready) {
-        raf = requestAnimationFrame(step);
-      }
-    };
-    raf = requestAnimationFrame(step);
-    return () => cancelAnimationFrame(raf);
-  }, [screen, sceneError, raceSceneReady]);
 
   const handleQualifyingFinished = useCallback(
     (
@@ -2066,16 +2294,15 @@ export default function App() {
       activeCompound: startCompound,
       tireWearPct: 0,
       pitState: 'track',
+      aiWinner: null,
     }));
     setPaused(false);
-    setSceneError(null);
     setFinalStandings([]);
     rearViewPointerRef.current = null;
     setRearView(false);
     inputRef.current = { throttle: false, brake: false, steerTarget: 0, drsRequested: false };
     resetAllSteering(180);
     if (!raceSceneReadyRef.current) {
-      setLoadingProgress(10);
       setViewportKey((k) => k + 1);
       setScreen('loading');
       return;
@@ -2084,13 +2311,39 @@ export default function App() {
     setScreen('racing');
   };
 
+  useEffect(() => {
+    if (screen === 'garage') {
+      returningFromRaceRef.current = false;
+      launchingSessionRef.current = false;
+      setIsLaunchingSession(false);
+      setReadyToMountRaceKey(-1);
+      return;
+    }
+    if (screen === 'intro') {
+      launchingSessionRef.current = false;
+      setIsLaunchingSession(false);
+      setReadyToMountRaceKey(-1);
+      return;
+    }
+    if (screen === 'racing') {
+      launchingSessionRef.current = false;
+      setIsLaunchingSession(false);
+      setReadyToMountRaceKey(viewportKey);
+      return;
+    }
+    if (screen === 'loading' && readyToMountRaceKey !== viewportKey) {
+      setReadyToMountRaceKey(viewportKey);
+    }
+  }, [screen, viewportKey, readyToMountRaceKey]);
+
   const handleBackToGarage = () => {
+    if (returningFromRaceRef.current || screenRef.current === 'garage') return;
+    returningFromRaceRef.current = true;
     setPaused(false);
     setIsLanRaceActive(false);
     raceAudio.setRaceActive(false);
     raceSceneReadyRef.current = false;
     setRaceSceneReady(false);
-    setSceneError(null);
     rearViewPointerRef.current = null;
     setRearView(false);
     inputRef.current = { throttle: false, brake: false, steerTarget: 0, drsRequested: false };
@@ -2223,12 +2476,13 @@ export default function App() {
                 isCssRotated={isPortrait}
                 paused={garageViewportPaused}
                 liveryEditorActive={activeMenuTab === 'garage' && liveryEditorActive}
+                garagePanelCollapsed={garagePanelCollapsed}
                 cameraPanMode={cameraPanMode}
                 cameraViewRequest={cameraViewRequest}
                 selectedLayerId={selectedLiveryLayerId}
                 snapCenterEnabled={snapCenterEnabled}
                 snapAngleEnabled={snapAngleEnabled}
-                onSelectLayer={setSelectedLiveryLayerId}
+                onSelectLayer={handleSelectLiveryLayer}
                 onPatchLayer={handlePatchTeamLiveryLayer}
                 onRegisterPlacementResolver={handleRegisterPlacementResolver}
               />
@@ -2284,7 +2538,7 @@ export default function App() {
                         <div className="flex items-center gap-1.5 font-display text-[11px] sm:text-xs font-bold tracking-wider text-white">
                           <CountryFlag code={playerProfile.flagCode} size="xs" />
                           <span className="truncate">
-                            {playerProfile.name.trim() || t.profileDefaultName}
+                            {getPlayerFullName(playerProfile) || t.profileDefaultName}
                           </span>
                         </div>
                         <div className="flex items-center gap-1 text-[10px] text-white/75 truncate mt-0.5 tabular-nums">
@@ -2475,12 +2729,14 @@ export default function App() {
             {/* DEDICATED INDEPENDENT SCREENS WITH CLEAR VOLVER BUTTON */}
             {activeMenuTab === 'career' && (
               <CareerScreen
-                career={career}
+                career={effectiveCareer}
+                avatarDataUrl={playerProfile.avatarDataUrl}
                 teams={teams}
                 drivingMode={settings.drivingMode}
                 language={settings.language}
                 t={t}
-                onBack={() => setActiveMenuTab(null)}
+                onBack={handleCloseMenuTab}
+                isLaunching={isLaunchingSession}
                 onRunBarcelonaTrial={handleRunBarcelonaTrial}
                 onSignOffer={handleSignCareerOffer}
                 onToggleSponsor={handleToggleCareerSponsor}
@@ -2507,7 +2763,8 @@ export default function App() {
                 selectedDriverIndex={selectedDriverIndex}
                 language={settings.language}
                 t={t}
-                onBack={() => setActiveMenuTab(null)}
+                onBack={handleCloseMenuTab}
+                isLaunching={isLaunchingSession}
                 onChangeFormat={handleChangeChampFormat}
                 onToggleTrack={handleToggleChampTrack}
                 onFillOfficialTracks={handleFillOfficialChampTracks}
@@ -2532,7 +2789,8 @@ export default function App() {
                 settings={settings}
                 totalLaps={totalLaps}
                 t={t}
-                onBack={() => setActiveMenuTab(null)}
+                onBack={handleCloseMenuTab}
+                isLaunching={isLaunchingSession}
                 onUpdateSettings={updateSettings}
                 onChangeTotalLaps={handleChangeTotalLaps}
                 onStartSimpleRace={() => {
@@ -2563,7 +2821,7 @@ export default function App() {
                 settings={settings}
                 totalLaps={totalLaps}
                 t={t}
-                onBack={() => setActiveMenuTab(null)}
+                onBack={handleCloseMenuTab}
               />
             )}
 
@@ -2576,14 +2834,14 @@ export default function App() {
                 carSetup={settings.carSetup}
                 language={settings.language}
                 t={t}
-                onBack={() => setActiveMenuTab(null)}
+                onBack={handleCloseMenuTab}
                 onSelectTeamDelta={handleSelectTeam}
                 onSelectDriverIndex={setSelectedDriverIndex}
                 onUpdateTeamName={handleUpdateTeamName}
                 onUpdateTeamFlag={handleUpdateTeamFlag}
                 onUpdateTeamColor={handleUpdateTeamColor}
                 selectedLiveryLayerId={selectedLiveryLayerId}
-                onSelectLiveryLayer={setSelectedLiveryLayerId}
+                onSelectLiveryLayer={handleSelectLiveryLayer}
                 canUndoLivery={liveryHistory.past.length > 0}
                 canRedoLivery={liveryHistory.future.length > 0}
                 onUndoLivery={handleUndoLivery}
@@ -2595,6 +2853,8 @@ export default function App() {
                 onLiveryEditorActiveChange={setLiveryEditorActive}
                 onRequestCameraView={handleRequestCameraView}
                 haloEnabled={settings.haloEnabled}
+                panelCollapsed={garagePanelCollapsed}
+                onTogglePanelCollapsed={() => setGaragePanelCollapsed((v) => !v)}
                 cameraPanMode={cameraPanMode}
                 onToggleCameraPanMode={() => setCameraPanMode((v) => !v)}
                 snapCenterEnabled={snapCenterEnabled}
@@ -2624,7 +2884,7 @@ export default function App() {
               <SettingsScreen
                 settings={settings}
                 t={t}
-                onBack={() => setActiveMenuTab(null)}
+                onBack={handleCloseMenuTab}
                 onRequestTiltPermission={requestTiltPermission}
                 onUpdateSettings={updateSettings}
               />
@@ -2635,7 +2895,7 @@ export default function App() {
                 profile={playerProfile}
                 language={settings.language}
                 t={t}
-                onBack={() => setActiveMenuTab(null)}
+                onBack={handleCloseMenuTab}
                 onUpdateProfile={handleUpdateProfile}
                 onClearStats={handleClearProfileStats}
               />
@@ -2647,86 +2907,95 @@ export default function App() {
         {screen !== 'garage' && screen !== 'intro' && (
           <div className="relative w-full h-full bg-[#090b10]">
             <SceneErrorBoundary
+              key={`boundary-${settings.circuitId}-${sessionType}-${viewportKey}`}
               fallbackTitle={activeCircuit.name}
               backLabel={t.backToGarage}
               onReset={handleBackToGarage}
             >
-              <RaceViewport
-                key={`race-${settings.circuitId}-${sessionType}-${viewportKey}`}
-                screen={screen}
-                sessionType={sessionType}
-                enableFormationLap={
-                  (activeRaceMode === 'career' || activeRaceMode === 'championship') &&
-                  sessionType === 'race'
-                }
-                skipFormationRef={skipFormationRef}
-                startingGridOrder={startingGridOrder}
-                raceSeed={raceSeed}
-                teams={effectiveRaceTeams}
-                selectedTeamIndex={effectiveRaceTeamIdx}
-                selectedDriverIndex={effectiveRaceDriverIdx}
-                totalLaps={totalLaps}
-                settings={settings}
-                paused={paused}
-                tcamPreviewActive={screen === 'racing' && paused && showTcamEditor}
-                photoModeActive={screen === 'racing' && paused && showPhotoMode && !isLanRaceActive}
-                photoControlModeRef={photoControlModeRef}
-                photoHeightOffsetRef={photoHeightOffsetRef}
-                photoPitchTiltRef={photoPitchTiltRef}
-                photoResetToken={photoResetToken}
-                photoCaptureRef={photoCaptureRef}
-                steerResetToken={steerResetToken}
-                inputRef={inputRef}
-                pendingPitCompoundRef={pendingPitCompoundRef}
-                rearViewActiveRef={rearViewActiveRef}
-                onPitStopComplete={handlePitStopComplete}
-                onPreRaceWeather={handlePreRaceWeather}
-                onMinimapReady={setMinimapPath}
-                onSceneReady={handleRaceSceneReady}
-                onSceneError={handleRaceSceneError}
-                onTelemetry={handleTelemetryUpdate}
-                onRaceFinished={handleRaceFinished}
-                onQualifyingFinished={handleQualifyingFinished}
-                onTimeTrialFinished={handleTimeTrialFinished}
-                lanBridge={isLanRaceActive ? lan.raceBridge : null}
-              />
+              {readyToMountRaceKey === viewportKey && (
+                <RaceViewport
+                  key={`race-${settings.circuitId}-${sessionType}-${viewportKey}`}
+                  screen={screen}
+                  sessionType={sessionType}
+                  enableFormationLap={
+                    (activeRaceMode === 'career' || activeRaceMode === 'championship') &&
+                    sessionType === 'race'
+                  }
+                  skipFormationRef={skipFormationRef}
+                  startingGridOrder={startingGridOrder}
+                  raceSeed={raceSeed}
+                  teams={effectiveRaceTeams}
+                  selectedTeamIndex={effectiveRaceTeamIdx}
+                  selectedDriverIndex={effectiveRaceDriverIdx}
+                  totalLaps={totalLaps}
+                  settings={settings}
+                  paused={paused}
+                  tcamPreviewActive={screen === 'racing' && paused && showTcamEditor}
+                  photoModeActive={screen === 'racing' && paused && showPhotoMode && !isLanRaceActive}
+                  photoControlModeRef={photoControlModeRef}
+                  photoHeightOffsetRef={photoHeightOffsetRef}
+                  photoPitchTiltRef={photoPitchTiltRef}
+                  photoResetToken={photoResetToken}
+                  photoCaptureRef={photoCaptureRef}
+                  steerResetToken={steerResetToken}
+                  inputRef={inputRef}
+                  pendingPitCompoundRef={pendingPitCompoundRef}
+                  manualPitControlRef={manualPitControlRef}
+                  rearViewActiveRef={rearViewActiveRef}
+                  startLightsSyncRef={startLightsSyncRef}
+                  startFromPresentationRef={startFromPresentationRef}
+                  syncPreRaceCompoundRef={syncPreRaceCompoundRef}
+                  onPitStopComplete={handlePitStopComplete}
+                  onPreRaceWeather={handlePreRaceWeather}
+                  onMinimapReady={setMinimapPath}
+                  onLoadProgress={handleRaceLoadProgress}
+                  onSceneReady={handleRaceSceneReady}
+                  onSceneError={handleRaceSceneError}
+                  onTelemetry={handleTelemetryUpdate}
+                  onRaceFinished={handleRaceFinished}
+                  onQualifyingFinished={handleQualifyingFinished}
+                  onTimeTrialFinished={handleTimeTrialFinished}
+                  lanBridge={isLanRaceActive ? lan.raceBridge : null}
+                />
+              )}
             </SceneErrorBoundary>
 
-            {/* SCENE RECOVERY OVERLAY */}
-            {sceneError && (
-              <div className="fixed inset-0 z-50 flex flex-col items-center justify-center gap-4 bg-[#090b10]/95 p-6 text-center">
-                <div className="font-display text-lg font-bold tracking-wider text-white">
-                  {activeCircuit.name}
+            {/* TRANSITION SPINNER OVERLAY (pure CSS/GPU rotating ring until full circuit is ready) */}
+            {(screen === 'loading' || screen === 'racing') && !raceSceneReady && (
+              <div
+                data-loading-spinner="true"
+                className="fixed inset-0 z-30 flex flex-col justify-between p-3 sm:p-6 overflow-hidden bg-[#090b10] select-none pointer-events-auto"
+                onClick={(e) => {
+                  e.preventDefault();
+                  e.stopPropagation();
+                }}
+                onPointerDown={(e) => e.stopPropagation()}
+                onTouchStart={(e) => e.stopPropagation()}
+                onWheel={(e) => e.stopPropagation()}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <div className="py-0.5 select-none shrink-0 w-[165px] sm:w-[228px]">
+                    <FormulaGpLogo className="w-full h-auto max-w-full block" />
+                  </div>
                 </div>
-                <p className="text-xs text-white/70 max-w-sm">{sceneError}</p>
-                <div className="flex items-center gap-3">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      raceSceneReadyRef.current = false;
-                      setRaceSceneReady(false);
-                      setSceneError(null);
-                      setViewportKey((k) => k + 1);
-                      setScreen('loading');
-                    }}
-                    className="px-5 py-2.5 rounded-lg bg-red-600 hover:bg-red-500 font-display text-xs font-bold tracking-wider text-white transition-colors"
-                  >
-                    {t.restartRace}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={handleBackToGarage}
-                    className="px-5 py-2.5 rounded-lg bg-white/10 hover:bg-white/20 font-display text-xs font-bold tracking-wider text-white transition-colors"
-                  >
-                    {t.backToGarage}
-                  </button>
+
+                <div className="flex-1 flex items-center justify-center">
+                  <div
+                    aria-hidden="true"
+                    className="w-11 h-11 sm:w-12 sm:h-12 rounded-full border-[3.5px] border-white/15 border-t-[#ff4500] animate-spin will-change-transform"
+                  />
                 </div>
+
+                <div className="h-6 sm:h-8 shrink-0" aria-hidden="true" />
               </div>
             )}
 
-            {/* LOADING / CIRCUIT PRESENTATION OVERLAY */}
-            {!sceneError && (screen === 'loading' || (screen === 'racing' && !raceSceneReady)) && (
-              <div className="fixed inset-0 z-30 flex flex-col justify-between p-3 sm:p-6 overflow-hidden bg-gradient-to-t from-black/88 via-[#090b10]/25 to-black/45">
+            {/* CIRCUIT PRESENTATION SCREEN (shown only after full circuit load settles) */}
+            {screen === 'loading' && raceSceneReady && (
+              <div
+                data-presentation-ready="true"
+                className="fixed inset-0 z-30 flex flex-col justify-between p-3 sm:p-6 overflow-hidden bg-gradient-to-t from-black/88 via-[#090b10]/25 to-black/45"
+              >
                 <div className="flex items-center justify-between gap-2">
                   <div className="py-0.5 select-none shrink-0 w-[165px] sm:w-[228px]">
                     <FormulaGpLogo className="w-full h-auto max-w-full block" />
@@ -2735,12 +3004,18 @@ export default function App() {
                   <div className="flex items-center gap-2">
                     <button
                       type="button"
-                      onClick={(e) => {
+                      onPointerDown={(e) => {
+                        if (e.pointerType === 'mouse' && e.button !== 0) return;
                         e.stopPropagation();
+                        setupPointerGuardRef.current = performance.now();
                         setShowSetupModal(true);
                       }}
-                      onPointerDown={(e) => e.stopPropagation()}
-                      className="flex items-center gap-1.5 px-3 sm:px-3.5 py-2 rounded-lg bg-black/80 hover:bg-black/95 border border-white/20 text-[11px] sm:text-xs font-display font-bold tracking-wider uppercase text-white shadow-xl transition-colors cursor-pointer"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (performance.now() - setupPointerGuardRef.current < 450) return;
+                        setShowSetupModal(true);
+                      }}
+                      className="flex items-center gap-1.5 px-3 sm:px-3.5 py-2 rounded-lg bg-black/80 hover:bg-black/95 border border-white/20 text-[11px] sm:text-xs font-display font-bold tracking-wider uppercase text-white shadow-xl transition-none touch-manipulation cursor-pointer"
                     >
                       <SlidersHorizontal className="w-3.5 h-3.5 text-orange-400 shrink-0" />
                       <span>{t.setupLabel}</span>
@@ -2749,26 +3024,34 @@ export default function App() {
                       )}
                     </button>
 
-                    {raceSceneReady && (
-                      <button
-                        type="button"
-                        onClick={handleContinueFromIntro}
-                        className="flex items-center gap-1.5 px-4 sm:px-5 py-2 bg-gradient-to-r from-[#ff4500] to-[#ff6a00] hover:brightness-110 active:scale-95 text-white font-display text-xs sm:text-sm font-bold italic tracking-wider skew-btn shadow-xl transition-all cursor-pointer"
-                      >
-                        <Play className="w-3.5 h-3.5 fill-current unskew" />
-                        <span className="inline-block unskew">{t.continueRace}</span>
-                      </button>
-                    )}
+                    <button
+                      type="button"
+                      onPointerDown={(e) => {
+                        if (e.pointerType === 'mouse' && e.button !== 0) return;
+                        e.stopPropagation();
+                        startPointerGuardRef.current = performance.now();
+                        handleContinueFromIntro();
+                      }}
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (performance.now() - startPointerGuardRef.current < 500) return;
+                        handleContinueFromIntro();
+                      }}
+                      className="flex items-center gap-1.5 px-4 sm:px-5 py-2 bg-gradient-to-r from-[#ff4500] to-[#ff6a00] hover:brightness-110 text-white font-display text-xs sm:text-sm font-bold italic tracking-wider skew-btn shadow-xl transition-none touch-manipulation cursor-pointer"
+                    >
+                      <Play className="w-3.5 h-3.5 fill-current unskew" />
+                      <span className="inline-block unskew">{t.continueRace}</span>
+                    </button>
                   </div>
                 </div>
 
-                {/* Bottom Loading Bar, Quick Tire Selector & Circuit + Weather Briefing */}
+                {/* Bottom Quick Tire Selector & Circuit + Weather Briefing */}
                 <div className="flex flex-row items-end justify-between gap-3 sm:gap-4">
                   <div className="w-[268px] sm:w-[336px] shrink-0 flex flex-col gap-1.5 sm:gap-2">
                     <div
                       onClick={(e) => e.stopPropagation()}
                       onPointerDown={(e) => e.stopPropagation()}
-                      className="bg-black/80 border border-white/15 rounded-lg p-1.5 sm:p-2 shadow-xl cursor-default"
+                      className="bg-black/80 border border-white/15 rounded-lg p-1.5 sm:p-2 shadow-xl cursor-default touch-manipulation"
                     >
                       <div className="flex items-center justify-between gap-2 px-0.5 mb-1">
                         <span className="text-[10px] sm:text-[11px] font-display font-bold uppercase tracking-wider text-white/65">
@@ -2788,13 +3071,19 @@ export default function App() {
                             <button
                               key={cmp.id}
                               type="button"
+                              aria-pressed={selected}
+                              onPointerDown={(e) => {
+                                if (e.pointerType === 'mouse' && e.button !== 0) return;
+                                e.stopPropagation();
+                                tirePointerGuardRef.current = performance.now();
+                                handleSelectStartingTire(cmp.id);
+                              }}
                               onClick={(e) => {
                                 e.stopPropagation();
-                                updateSettings({ tireCompound: cmp.id });
-                                pendingPitCompoundRef.current = cmp.id;
-                                setPendingPitCompound(cmp.id);
+                                if (performance.now() - tirePointerGuardRef.current < 450) return;
+                                handleSelectStartingTire(cmp.id);
                               }}
-                              className={`flex flex-col items-center justify-center gap-0.5 py-1 px-0.5 sm:px-1 rounded border transition-colors min-w-0 ${
+                              className={`flex flex-col items-center justify-center gap-0.5 py-1 px-0.5 sm:px-1 rounded border transition-none touch-manipulation min-w-0 cursor-pointer ${
                                 selected
                                   ? 'bg-white/20 border-white text-white shadow-sm'
                                   : 'bg-[#141722]/90 border-white/10 text-white/70 hover:bg-white/10 hover:text-white'
@@ -2810,26 +3099,13 @@ export default function App() {
                       </div>
                     </div>
 
-                    <div>
-                      <div className="text-[10px] sm:text-xs font-display font-bold tracking-widest text-white/90 mb-1">
-                        {raceSceneReady ? t.trackReadyLabel : t.loadingLabel}
-                      </div>
-                      <div className="h-2 sm:h-2.5 w-full bg-white/15 skew-btn overflow-hidden mb-1">
-                        <div
-                          className={`h-full transition-all duration-100 ${
-                            raceSceneReady ? 'bg-emerald-500' : 'bg-red-600'
-                          }`}
-                          style={{ width: `${loadingProgress}%` }}
-                        />
-                      </div>
-                      <div className="font-display text-xs sm:text-base font-bold tracking-wider text-white">
-                        {activeCircuit.grandPrix} ·{' '}
-                        {sessionType === 'qualifying'
-                          ? t.qualifyingBadge
-                          : sessionType === 'timeTrial'
-                            ? `${t.timeTrialBadge} ${formatLapTime(getTrialTargetLapMs(settings.drivingMode))}`
-                            : `${totalLaps} ${t.lapsLabel}`}
-                      </div>
+                    <div className="font-display text-xs sm:text-base font-bold tracking-wider text-white">
+                      {activeCircuit.grandPrix} ·{' '}
+                      {sessionType === 'qualifying'
+                        ? t.qualifyingBadge
+                        : sessionType === 'timeTrial'
+                          ? `${t.timeTrialBadge} ${formatLapTime(getTrialTargetLapMs(settings.drivingMode))}`
+                          : `${totalLaps} ${t.lapsLabel}`}
                     </div>
                   </div>
 
@@ -2877,7 +3153,7 @@ export default function App() {
             )}
 
             {/* LIVE RACE HUD + TOUCH CONTROLS */}
-            {!sceneError && screen === 'racing' && raceSceneReady && !paused && (
+            {screen === 'racing' && raceSceneReady && !paused && (
               <>
                 <RaceHud
                   telemetry={telemetry}
@@ -2885,11 +3161,19 @@ export default function App() {
                   targetLapMs={sessionType === 'timeTrial' ? getTrialTargetLapMs(settings.drivingMode) : null}
                   minimapPath={minimapPath}
                   cameraMode={settings.cameraMode}
-                  rearViewActive={rearViewActive}
+                  rearViewBtnRef={rearViewBtnRef}
                   drsMode={settings.drsMode}
                   pendingPitCompound={pendingPitCompound}
+                  pitStopMode={settings.pitStopMode ?? 'auto'}
+                  manualPitPhase={manualPitPhase}
+                  manualPitChanged={manualPitChanged}
+                  manualPitActiveTire={manualPitActiveTire}
+                  manualPitDoneMs={manualPitDoneMs}
+                  startLightsSyncRef={startLightsSyncRef}
                   t={t}
                   onSelectPitCompound={handleSelectPitCompound}
+                  onConfirmManualPit={handleConfirmManualPit}
+                  onManualPitTireClick={handleManualPitTireClick}
                   onCycleCamera={cycleCamera}
                   onRearViewPointerDown={handleRearViewPointerDown}
                   onRearViewPointerUp={handleRearViewPointerUp}

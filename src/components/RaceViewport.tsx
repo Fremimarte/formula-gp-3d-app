@@ -1,8 +1,15 @@
-import { memo, useEffect, useMemo, useRef } from 'react';
+import { forwardRef, memo, type MutableRefObject, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import * as THREE from 'three';
 import { raceAudio } from '../game/audio';
-import { createF1CarRig, CarRig, setF1RainLightLit } from '../game/carModel';
+import {
+  createF1CarRig,
+  CarRig,
+  markSharedCarTexturesDirty,
+  setF1RainLightLit,
+} from '../game/carModel';
+import { markAllLiveryTexturesDirty } from '../game/liveryCanvas';
 import { CountryFlag } from './CountryFlag';
+import type { StartLightsSyncTarget } from './RaceHud';
 import {
   drawFormulaGpLogoToCanvas,
   FORMULA_GP_LOGO_VIEWBOX,
@@ -25,11 +32,14 @@ import {
   resolveTargetPixelRatio,
 } from '../game/rendererUtils';
 import {
-  buildCircuitTrack,
+  acquireCachedCircuitTrack,
   BuiltTrack,
+  getCachedTrackPrep,
+  invalidateBuiltTrackCache,
   LateralBoundsResult,
   MinimapPoint,
   ProjectPointResult,
+  releaseCachedCircuitTrack,
   TRACK_LIGHTING,
 } from '../game/track';
 import {
@@ -66,6 +76,49 @@ const PIT_STOP_DURATION_SEC = 2.4;
 // for calmer, cleaner visual legibility on mobile while keeping realistic F1 km/h on HUD/gauges.
 const TRACK_DISPLACEMENT_SCALE = 0.78;
 
+interface QualiRawSortRow {
+  id: string;
+  code: string;
+  name: string;
+  flagCode: string;
+  teamId: string;
+  teamName: string;
+  teamColor: string;
+  teamFlagCode: string;
+  isPlayer: boolean;
+  posted: boolean;
+  sortMs: number;
+  displayLapMs: number | null;
+}
+
+function compareQualiRawSortRows(a: QualiRawSortRow, b: QualiRawSortRow): number {
+  return a.sortMs - b.sortMs || (a.isPlayer ? -1 : 1);
+}
+
+function compareRacersForStandings(
+  a: { finished: boolean; finishTimeMs: number; totalProgress: number },
+  b: { finished: boolean; finishTimeMs: number; totalProgress: number }
+): number {
+  if (a.finished && b.finished) return a.finishTimeMs - b.finishTimeMs;
+  if (a.finished) return -1;
+  if (b.finished) return 1;
+  return b.totalProgress - a.totalProgress;
+}
+
+function syncEmitBuffer<T>(pool: readonly T[], dst: T[]): T[] {
+  dst.length = pool.length;
+  for (let i = 0; i < pool.length; i++) {
+    dst[i] = pool[i];
+  }
+  return dst;
+}
+
+export interface ManualPitControl {
+  addGunTimeSec: (sec: number) => void;
+  completeStop: () => number;
+  reset: () => void;
+}
+
 interface RaceViewportProps {
   screen: GameScreen;
   sessionType?: RaceSessionType;
@@ -89,10 +142,15 @@ interface RaceViewportProps {
   steerResetToken: number;
   inputRef: React.MutableRefObject<ControlInputState>;
   pendingPitCompoundRef: React.MutableRefObject<TireCompoundId>;
+  manualPitControlRef?: React.MutableRefObject<ManualPitControl | null>;
   rearViewActiveRef: React.MutableRefObject<boolean>;
+  startLightsSyncRef?: React.MutableRefObject<StartLightsSyncTarget | null>;
+  startFromPresentationRef?: React.MutableRefObject<(() => boolean) | null>;
+  syncPreRaceCompoundRef?: React.MutableRefObject<((compound: TireCompoundId) => void) | null>;
   onPitStopComplete: (compound: TireCompoundId) => void;
   onPreRaceWeather?: (condition: TrackCondition, isRaining: boolean) => void;
   onMinimapReady: (path: MinimapPoint[]) => void;
+  onLoadProgress?: (progress: number) => void;
   onSceneReady: () => void;
   onSceneError: (message: string) => void;
   onTelemetry: (telemetry: RaceTelemetry) => void;
@@ -244,6 +302,59 @@ const _camForward = new THREE.Vector3();
 const _camUp = new THREE.Vector3();
 const _camUpBanked = new THREE.Vector3();
 
+interface ClosestAiDriverInfo {
+  id: string;
+  code: string;
+  flagCode: string;
+}
+
+interface ClosestAiLabelHandle {
+  setDriver: (drv: ClosestAiDriverInfo | null) => void;
+}
+
+const ClosestAiLabelBadge = memo(
+  forwardRef<HTMLDivElement, { handleRef: MutableRefObject<ClosestAiLabelHandle | null> }>(
+    function ClosestAiLabelBadge({ handleRef }, ref) {
+      const [driver, setDriver] = useState<ClosestAiDriverInfo | null>(null);
+      useImperativeHandle(
+        handleRef,
+        () => ({
+          setDriver: (next) => {
+            setDriver((prev) => {
+              if (!prev && !next) return prev;
+              if (prev && next && prev.id === next.id && prev.code === next.code && prev.flagCode === next.flagCode) {
+                return prev;
+              }
+              return next;
+            });
+          },
+        }),
+        []
+      );
+      return (
+        <div
+          ref={ref}
+          style={{
+            opacity: 0,
+            transform: 'translate3d(-9999px, -9999px, 0) translate(-50%, -100%)',
+            willChange: 'transform, opacity',
+          }}
+          className="absolute top-0 left-0 inline-flex items-center gap-1 px-1.5 py-[2px] rounded-[4px] bg-[#0a101b]/88 border border-white/22 shadow-sm select-none"
+        >
+          {driver ? (
+            <>
+              <CountryFlag code={driver.flagCode} size="xs" />
+              <span className="font-display text-[10px] font-extrabold tracking-wider text-white/95 leading-none">
+                {driver.code}
+              </span>
+            </>
+          ) : null}
+        </div>
+      );
+    }
+  )
+);
+
 // 2D OBB SAT footprint matching the F1 car chassis/wheels (2.02m wide x 4.76m long)
 const CAR_HALF_W = 1.01;
 const CAR_HALF_L = 2.38;
@@ -265,11 +376,20 @@ const F1_CHASSIS_SPEC = {
 const GEAR_THRESHOLDS = [0, 78, 126, 170, 212, 248, 278, 298, 358];
 const GEAR_MIN_RPM = [4800, 8200, 9000, 9600, 10100, 10450, 10700, 10850];
 
+interface GearRpmResult {
+  gear: number;
+  rpm: number;
+  ratio: number;
+}
+const _gearRpmOut: GearRpmResult = { gear: 1, rpm: 4800, ratio: 0 };
+const _lanPresentSlots = new Set<number>();
+
 function getGearAndRpm(
   speedKph: number,
   prevGear?: number,
-  throttleActive = true
-): { gear: number; rpm: number; ratio: number } {
+  throttleActive = true,
+  out: GearRpmResult = _gearRpmOut
+): GearRpmResult {
   let gear = 1;
   if (typeof prevGear === 'number' && prevGear >= 1 && prevGear <= 8) {
     gear = prevGear;
@@ -289,8 +409,10 @@ function getGearAndRpm(
   const high = GEAR_THRESHOLDS[gear];
   const ratio = Math.max(0, Math.min(1, (speedKph - low) / Math.max(1, high - low)));
   const minRpm = GEAR_MIN_RPM[gear - 1];
-  const rpm = Math.round(minRpm + ratio * (12700 - minRpm));
-  return { gear, rpm, ratio };
+  out.gear = gear;
+  out.rpm = Math.round(minRpm + ratio * (12700 - minRpm));
+  out.ratio = ratio;
+  return out;
 }
 
 function getTopGearRpmBreath(gear: number, throttleActive: boolean, elapsedMs: number): number {
@@ -321,10 +443,15 @@ export const RaceViewport = memo(function RaceViewport({
   steerResetToken,
   inputRef,
   pendingPitCompoundRef,
+  manualPitControlRef,
   rearViewActiveRef,
+  startLightsSyncRef,
+  startFromPresentationRef,
+  syncPreRaceCompoundRef,
   onPitStopComplete,
   onPreRaceWeather,
   onMinimapReady,
+  onLoadProgress,
   onSceneReady,
   onSceneError,
   onTelemetry,
@@ -334,9 +461,17 @@ export const RaceViewport = memo(function RaceViewport({
   lanBridge = null,
 }: RaceViewportProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
-  const aiLabelElsRef = useRef<Map<string, HTMLDivElement>>(new Map());
+  const singleAiLabelElRef = useRef<HTMLDivElement | null>(null);
+  const closestAiLabelHandleRef = useRef<ClosestAiLabelHandle | null>(null);
   const screenRef = useRef(screen);
   const sessionTypeRef = useRef<RaceSessionType>(sessionType);
+  const startLightsSyncRefRef = useRef(startLightsSyncRef);
+  startLightsSyncRefRef.current = startLightsSyncRef;
+  const startFromPresentationRefRef = useRef(startFromPresentationRef);
+  startFromPresentationRefRef.current = startFromPresentationRef;
+  const syncPreRaceCompoundRefRef = useRef(syncPreRaceCompoundRef);
+  syncPreRaceCompoundRefRef.current = syncPreRaceCompoundRef;
+  const enteredFromPresentationSeedRef = useRef<number | null>(null);
   const enableFormationLapRef = useRef(enableFormationLap);
   const startingGridOrderRef = useRef<string[] | undefined>(startingGridOrder);
   const raceSeedRef = useRef(raceSeed);
@@ -355,6 +490,8 @@ export const RaceViewport = memo(function RaceViewport({
   const teamsRef = useRef(teams);
   const selectedTeamIdxRef = useRef(selectedTeamIndex);
   const selectedDriverIdxRef = useRef(selectedDriverIndex);
+  const manualPitControlRefRef = useRef(manualPitControlRef);
+  manualPitControlRefRef.current = manualPitControlRef;
   const onPitStopCompleteRef = useRef(onPitStopComplete);
   const onPreRaceWeatherRef = useRef(onPreRaceWeather);
   const onTelemetryRef = useRef(onTelemetry);
@@ -362,6 +499,7 @@ export const RaceViewport = memo(function RaceViewport({
   const onQualifyingFinishedRef = useRef(onQualifyingFinished);
   const onTimeTrialFinishedRef = useRef(onTimeTrialFinished);
   const onMinimapReadyRef = useRef(onMinimapReady);
+  const onLoadProgressRef = useRef(onLoadProgress);
   const onSceneReadyRef = useRef(onSceneReady);
   const onSceneErrorRef = useRef(onSceneError);
   const lanBridgeRef = useRef<LanRaceBridge | null>(lanBridge);
@@ -393,21 +531,9 @@ export const RaceViewport = memo(function RaceViewport({
   onQualifyingFinishedRef.current = onQualifyingFinished;
   onTimeTrialFinishedRef.current = onTimeTrialFinished;
   onMinimapReadyRef.current = onMinimapReady;
+  onLoadProgressRef.current = onLoadProgress;
   onSceneReadyRef.current = onSceneReady;
   onSceneErrorRef.current = onSceneError;
-
-  const aiLabelDrivers = useMemo(() => {
-    if (lanBridge) return [];
-    const list: Array<{ id: string; code: string; flagCode: string }> = [];
-    teams.forEach((team, tIdx) => {
-      ([0, 1] as const).forEach((dIdx) => {
-        if (tIdx === selectedTeamIndex && dIdx === selectedDriverIndex) return;
-        const drv = team.drivers[dIdx];
-        list.push({ id: drv.id, code: drv.code, flagCode: drv.flagCode });
-      });
-    });
-    return list;
-  }, [teams, selectedTeamIndex, selectedDriverIndex, lanBridge]);
 
   const trackRef = useRef<BuiltTrack | null>(null);
   const racerRigsRef = useRef<CarRig[]>([]);
@@ -447,6 +573,10 @@ export const RaceViewport = memo(function RaceViewport({
   // Reset grid whenever raceSeed changes or entering racing from loading/garage
   useEffect(() => {
     if (screen === 'racing' && sceneReadyRef.current && resetRaceRef.current) {
+      if (enteredFromPresentationSeedRef.current === raceSeed) {
+        enteredFromPresentationSeedRef.current = null;
+        return;
+      }
       const reroll = lastWeatherRollSeedRef.current !== raceSeed;
       resetRaceRef.current(reroll);
     }
@@ -461,12 +591,118 @@ export const RaceViewport = memo(function RaceViewport({
 
     let disposed = false;
     let frameId = 0;
+    let frameTimerId = 0;
+    let rearWarmupTimerId = 0;
+    let rearWarmupRafId = 0;
+    let rearWarmupDelayTimerId = 0;
+    let postGridAudioRafId = 0;
+    let bgAiTimerId = 0;
+    let contextLostTimerId = 0;
+    let firstPresentationRendered = false;
+    let firstGridFrameRendered = false;
+    let deferBgAiUntilFirstGridFrame = false;
+    let deferRearWarmupUntilAfterGrid = false;
+    let deferRaceAudioUnlockUntilAfterGrid = false;
+    let postStartVisualSyncPending = false;
+    let presentationDirty = true;
+    let rearViewWarmupDone = false;
+    let loadStage = 'init';
+    const nowPerf = () => (typeof performance !== 'undefined' ? performance.now() : Date.now());
+    const loadStartMs = nowPerf();
+    const loadTiming = {
+      circuitId: settingsRef.current.circuitId,
+      sessionType: sessionTypeRef.current,
+      trackPrepCacheHit: false,
+      trackCacheHit: false,
+      dataMs: 0,
+      envAndTexturesMs: 0,
+      geometryMs: 0,
+      playerCarMs: 0,
+      shadersWarmupMs: 0,
+      presentationMountMs: 0,
+      totalToPresentationMs: 0,
+      rearWarmupMs: 0,
+      bgAiCarsMs: 0,
+      bgAiCarsCount: 0,
+    };
+    let activeCleanup: (() => void) | null = null;
     let renderer: THREE.WebGLRenderer | null = null;
     let envTex: THREE.Texture | null = null;
     let shadowTex: THREE.Texture | null = null;
     let track: BuiltTrack | null = null;
     let resizeObserver: ResizeObserver | null = null;
 
+    const markLoadStage = (stage: string) => {
+      loadStage = stage;
+      if (!disposed) {
+        const elapsed = Math.round(nowPerf() - loadStartMs);
+        console.debug(`[RaceLoad] ${stage} (${elapsed}ms)`);
+      }
+    };
+    const reportProgress = (pct: number) => {
+      if (disposed) return;
+      onLoadProgressRef.current?.(Math.max(0, Math.min(100, Math.round(pct))));
+    };
+    const yieldToPaint = (): Promise<void> =>
+      new Promise<void>((resolve) => {
+        if (disposed) {
+          resolve();
+          return;
+        }
+        let settled = false;
+        let postRafTid = 0;
+        const finish = () => {
+          if (settled) return;
+          settled = true;
+          if (postRafTid) {
+            window.clearTimeout(postRafTid);
+            postRafTid = 0;
+          }
+          window.clearTimeout(fallbackTid);
+          resolve();
+        };
+        const fallbackTid = window.setTimeout(finish, 40);
+        if (typeof requestAnimationFrame === 'function') {
+          requestAnimationFrame(() => {
+            if (settled) return;
+            postRafTid = window.setTimeout(finish, 0);
+          });
+        }
+      });
+    const clearPendingTimers = () => {
+      if (frameId) {
+        cancelAnimationFrame(frameId);
+        frameId = 0;
+      }
+      if (frameTimerId) {
+        window.clearTimeout(frameTimerId);
+        frameTimerId = 0;
+      }
+      if (rearWarmupRafId) {
+        cancelAnimationFrame(rearWarmupRafId);
+        rearWarmupRafId = 0;
+      }
+      if (rearWarmupTimerId) {
+        window.clearTimeout(rearWarmupTimerId);
+        rearWarmupTimerId = 0;
+      }
+      if (rearWarmupDelayTimerId) {
+        window.clearTimeout(rearWarmupDelayTimerId);
+        rearWarmupDelayTimerId = 0;
+      }
+      if (postGridAudioRafId) {
+        cancelAnimationFrame(postGridAudioRafId);
+        postGridAudioRafId = 0;
+      }
+      if (bgAiTimerId) {
+        window.clearTimeout(bgAiTimerId);
+        bgAiTimerId = 0;
+      }
+      if (contextLostTimerId) {
+        window.clearTimeout(contextLostTimerId);
+        contextLostTimerId = 0;
+      }
+    };
     const isSoftwareGl = detectSoftwareWebGL();
     const isMobileViewport =
       typeof window !== 'undefined' &&
@@ -510,16 +746,63 @@ export const RaceViewport = memo(function RaceViewport({
     activeRenderer.setClearColor(baseFogHex, 1);
     container.appendChild(activeRenderer.domElement);
 
+    let contextLost = false;
+    let restoreEnvAndTextures: (() => void) | null = null;
     const onContextLost = (e: Event) => {
       e.preventDefault();
+      contextLost = true;
+      invalidateBuiltTrackCache(false);
       raceAudio.stop();
+      console.warn(`[RaceLoad] WebGL context lost during stage "${loadStage}"`);
+      if (!contextLostTimerId && !disposed) {
+        contextLostTimerId = window.setTimeout(() => {
+          contextLostTimerId = 0;
+          if (!disposed && contextLost && !firstPresentationRendered) {
+            onSceneErrorRef.current('WebGL context lost while loading track presentation');
+          }
+        }, 2000);
+      }
+    };
+    const onContextRestored = () => {
+      if (disposed) return;
+      contextLost = false;
+      if (contextLostTimerId) {
+        window.clearTimeout(contextLostTimerId);
+        contextLostTimerId = 0;
+      }
+      try {
+        activeRenderer.state.reset();
+      } catch {
+        // ignore if context is still settling
+      }
+      restoreEnvAndTextures?.();
+      presentationDirty = true;
     };
     activeRenderer.domElement.addEventListener('webglcontextlost', onContextLost);
+    activeRenderer.domElement.addEventListener('webglcontextrestored', onContextRestored);
 
-    const scene = new THREE.Scene();
-    const skyHorizonColor = new THREE.Color(baseFogHex);
-    scene.background = skyHorizonColor;
-    scene.fog = new THREE.FogExp2(baseFogHex, baseFogDensity);
+    const disposeRendererOnly = () => {
+      clearPendingTimers();
+      activeRenderer.domElement.removeEventListener('webglcontextlost', onContextLost);
+      activeRenderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
+      activeRenderer.dispose();
+      if (activeRenderer.domElement.parentElement === container) {
+        container.removeChild(activeRenderer.domElement);
+      }
+    };
+
+    const initScene = async () => {
+      markLoadStage('init-start');
+      reportProgress(14);
+      if (disposed) {
+        disposeRendererOnly();
+        return;
+      }
+
+      const scene = new THREE.Scene();
+      const skyHorizonColor = new THREE.Color(baseFogHex);
+      scene.background = skyHorizonColor;
+      scene.fog = new THREE.FogExp2(baseFogHex, baseFogDensity);
 
     // Lightweight atmospheric sky dome so distant mountains & clouds blend softly into the sky horizon
     const skyRadius = isSingapore ? 1320 : 2050;
@@ -598,9 +881,9 @@ export const RaceViewport = memo(function RaceViewport({
     rainLines.visible = false;
     scene.add(rainLines);
 
-    // Subtle single-draw-call water spray wake behind cars in rain/wet conditions (zero GC, zero FPS impact)
-    const SPRAY_PER_CAR = 10;
-    const MAX_SPRAY_CARS = 20;
+    // Subtle single-draw-call water spray wake behind cars in rain/wet conditions (fixed zero-GC pool, capped for packed starts)
+    const SPRAY_PER_CAR = 7;
+    const MAX_SPRAY_CARS = 12;
     const SPRAY_TOTAL = SPRAY_PER_CAR * MAX_SPRAY_CARS;
     const sprayPositions = new Float32Array(SPRAY_TOTAL * 3);
     const sprayVelocities = new Float32Array(SPRAY_TOTAL * 3);
@@ -727,7 +1010,11 @@ export const RaceViewport = memo(function RaceViewport({
       lastAppliedCameraFov = camera.fov;
       activeRenderer.setSize(w, h);
       if (sceneReadyRef.current) {
-        activeRenderer.render(scene, camera);
+        presentationDirty = true;
+        if (screenRef.current === 'loading') {
+          activeRenderer.render(scene, camera);
+          presentationDirty = false;
+        }
       }
     };
     window.addEventListener('resize', handleResize);
@@ -745,7 +1032,9 @@ export const RaceViewport = memo(function RaceViewport({
 
     try {
       // 1. Glare-free Outdoor Environment & Balanced Key/Fill Lighting (synchronized with terrain/floodlight calibration)
+      const envStartMs = nowPerf();
       envTex = applyOutdoorEnvironment(scene, activeRenderer, isNightRace);
+      loadTiming.envAndTexturesMs += Math.round(nowPerf() - envStartMs);
 
       hemiLight = new THREE.HemisphereLight(
         isNightRace ? 0xe6f0ff : TRACK_LIGHTING.hemiSkyHex,
@@ -788,23 +1077,78 @@ export const RaceViewport = memo(function RaceViewport({
         scene.add(nightFillLight);
       }
 
-      // 2. Build Selected Circuit Track
+      markLoadStage('env-lighting');
+      reportProgress(28);
+      await yieldToPaint();
+      if (disposed) {
+        window.removeEventListener('resize', handleResize);
+        resizeObserver?.disconnect();
+        nightFillLight?.dispose();
+        envTex?.dispose();
+        skyGeo.dispose();
+        skyMat.dispose();
+        rainGeo.dispose();
+        rainMat.dispose();
+        sprayGeo.dispose();
+        sprayMat.dispose();
+        sprayTex.dispose();
+        disposeRendererOnly();
+        return;
+      }
+
+      // 2. Acquire Selected Circuit Track (reuses cached geometries, base materials & textures when available)
+      const dataStartMs = nowPerf();
+      loadTiming.trackPrepCacheHit = getCachedTrackPrep(settingsRef.current.circuitId) !== null;
+      loadTiming.dataMs = Math.round(nowPerf() - dataStartMs);
+
       const maxAniso = activeRenderer.capabilities.getMaxAnisotropy();
-      track = buildCircuitTrack(settingsRef.current.circuitId, maxAniso, !isSoftwareGl);
+      const geoStartMs = nowPerf();
+      const acquiredTrack = acquireCachedCircuitTrack(
+        settingsRef.current.circuitId,
+        maxAniso,
+        !isSoftwareGl
+      );
+      track = acquiredTrack.track;
+      loadTiming.trackCacheHit = acquiredTrack.cacheHit;
+      loadTiming.geometryMs = Math.round(nowPerf() - geoStartMs);
+
       track.setRacingLineVisible(settingsRef.current.racingLineEnabled);
       scene.add(track.group);
       trackRef.current = track;
       onMinimapReadyRef.current(track.minimapPath);
 
+      const shadowTexStartMs = nowPerf();
       shadowTex = createContactShadowTexture();
-    } catch (err) {
-      console.error('Failed to build 3D race track/environment:', err);
-      onSceneErrorRef.current('Track scene build failed');
-      return () => {
-        disposed = true;
+      loadTiming.envAndTexturesMs += Math.round(nowPerf() - shadowTexStartMs);
+
+      restoreEnvAndTextures = () => {
+        if (disposed) return;
+        try {
+          const oldEnv = envTex;
+          envTex = applyOutdoorEnvironment(scene, activeRenderer, isNightRace);
+          if (oldEnv && oldEnv !== envTex) {
+            oldEnv.dispose();
+          }
+          if (shadowTex) shadowTex.needsUpdate = true;
+          markAllLiveryTexturesDirty();
+          markSharedCarTexturesDirty();
+          for (let i = 0; i < racers.length; i++) {
+            racers[i].rig.refreshTextures();
+          }
+          if (sunLight.castShadow) {
+            sunLight.shadow.needsUpdate = true;
+          }
+        } catch (restoreErr) {
+          console.warn('Race context restore warning:', restoreErr);
+        }
+      };
+
+      markLoadStage(acquiredTrack.cacheHit ? 'track-cache-hit' : 'track-built');
+      reportProgress(58);
+      await yieldToPaint();
+      if (disposed) {
         window.removeEventListener('resize', handleResize);
         resizeObserver?.disconnect();
-        activeRenderer.domElement.removeEventListener('webglcontextlost', onContextLost);
         nightFillLight?.dispose();
         envTex?.dispose();
         shadowTex?.dispose();
@@ -815,12 +1159,36 @@ export const RaceViewport = memo(function RaceViewport({
         sprayGeo.dispose();
         sprayMat.dispose();
         sprayTex.dispose();
-        track?.dispose();
+        releaseCachedCircuitTrack(track);
+        disposeRendererOnly();
+        return;
+      }
+    } catch (err) {
+      console.error('Failed to build 3D race track/environment:', err);
+      onSceneErrorRef.current('Track scene build failed');
+      activeCleanup = () => {
+        disposed = true;
+        window.removeEventListener('resize', handleResize);
+        resizeObserver?.disconnect();
+        activeRenderer.domElement.removeEventListener('webglcontextlost', onContextLost);
+        activeRenderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
+        nightFillLight?.dispose();
+        envTex?.dispose();
+        shadowTex?.dispose();
+        skyGeo.dispose();
+        skyMat.dispose();
+        rainGeo.dispose();
+        rainMat.dispose();
+        sprayGeo.dispose();
+        sprayMat.dispose();
+        sprayTex.dispose();
+        releaseCachedCircuitTrack(track);
         activeRenderer.dispose();
         if (activeRenderer.domElement.parentElement === container) {
           container.removeChild(activeRenderer.domElement);
         }
       };
+      return;
     }
 
     const activeTrack = track;
@@ -1486,15 +1854,22 @@ export const RaceViewport = memo(function RaceViewport({
     let estimatedRefLapMs = activeRefRace.poleMs;
     const _minimapOut: MinimapPoint = { x: 0, y: 0 };
     const _labelProjVec = new THREE.Vector3();
-    const aiLabelCandidates: Array<{
-      id: string;
-      el: HTMLDivElement;
-      sx: number;
-      sy: number;
-      distSq: number;
-    }> = [];
-    const visibleAiLabelIds: string[] = [];
-    const nextVisibleAiLabelIds: string[] = [];
+    let activeAiLabelId: string | null = null;
+    let activeAiLabelVisible = false;
+    let smoothAiLabelX = -9999;
+    let smoothAiLabelY = -9999;
+    let lastAiLabelOpacity = -1;
+    let lastAiLabelScale = -1;
+    let lastAiLabelWrittenX = -9999;
+    let lastAiLabelWrittenY = -9999;
+    const hideSingleAiLabel = () => {
+      const el = singleAiLabelElRef.current;
+      if (el && lastAiLabelOpacity !== 0) {
+        el.style.opacity = '0';
+      }
+      lastAiLabelOpacity = 0;
+      activeAiLabelVisible = false;
+    };
 
     const _projOut: ProjectPointResult = {
       sampleIndex: 0,
@@ -1593,25 +1968,37 @@ export const RaceViewport = memo(function RaceViewport({
     }
     const remoteLanRigs = new Map<number, RemoteLanRigEntry>();
 
-    try {
-      const gridEntries = buildGridEntries();
-      gridEntries.forEach((entry) => {
-        const driver = entry.team.drivers[entry.driverIdx];
-        const rig = createF1CarRig(
-          entry.team,
-          driver,
-          shadowTex,
-          !isSoftwareGl,
-          entry.isPlayer,
-          'medium',
-          settingsRef.current.haloEnabled,
-          true,
-          !isMobileViewport,
-          !isMobileViewport || entry.isPlayer
-        );
-        scene.add(rig.root);
-        racerRigsRef.current.push(rig);
-        racers.push({
+    type GridEntryDef = {
+      team: TeamConfig;
+      teamIndex: number;
+      driverIdx: 0 | 1;
+      isPlayer: boolean;
+    };
+    const initialGridEntries: GridEntryDef[] = buildGridEntries();
+    const totalGridCount = Math.max(1, initialGridEntries.length);
+    const builtGridRacers: Array<RacerEntity | null> = new Array(totalGridCount).fill(null);
+    const pendingAiSlots: number[] = [];
+    let fullGridHydrated = false;
+    let bgAiStartMs = 0;
+
+    const createRacerForEntry = (entry: GridEntryDef, gridPos: number): RacerEntity => {
+      const driver = entry.team.drivers[entry.driverIdx];
+      const rig = createF1CarRig(
+        entry.team,
+        driver,
+        shadowTex,
+        !isSoftwareGl,
+        entry.isPlayer,
+        'medium',
+        settingsRef.current.haloEnabled,
+        true,
+        !isMobileViewport && (entry.isPlayer || settingsRef.current.graphics?.preset === 'high'),
+        entry.isPlayer || (!isMobileViewport && settingsRef.current.graphics?.preset === 'high')
+      );
+      scene.add(rig.root);
+      racerRigsRef.current.push(rig);
+
+      const racer: RacerEntity = {
         id: driver.id,
         code: driver.code,
         name: driver.name,
@@ -1693,16 +2080,82 @@ export const RaceViewport = memo(function RaceViewport({
         gridFz: -1,
         formationCheckpoint: 0,
         formationDone: false,
-      });
-    });
+      };
+      builtGridRacers[gridPos] = racer;
+      return racer;
+    };
+
+    const _prePosPt = new THREE.Vector3();
+    const _prePosTang = new THREE.Vector3();
+    const _prePosRt = new THREE.Vector3();
+    const _prePosUp = new THREE.Vector3(0, 1, 0);
+    const positionCarVisuallyAtGridSlot = (racer: RacerEntity, gridPos: number) => {
+      const isSoloHotlap = sessionTypeRef.current !== 'race';
+      const row = Math.floor(gridPos / 2);
+      const col = gridPos % 2 === 0 ? -1 : 1;
+      const distBack = isSoloHotlap
+        ? Math.min(115, activeTrack.totalLength * 0.03)
+        : 9 + row * 7.2 + (col === 1 ? 2.8 : 0);
+      const uBack = (((1 - distBack / activeTrack.totalLength) % 1) + 1) % 1;
+      activeTrack.curve.getPointAt(uBack, _prePosPt);
+      activeTrack.curve.getTangentAt(uBack, _prePosTang).normalize();
+      _prePosRt.crossVectors(_prePosTang, _prePosUp).normalize();
+      const lane = isSoloHotlap ? 0 : col * 3.1;
+      racer.pos.copy(_prePosPt).addScaledVector(_prePosRt, lane);
+      racer.yaw = Math.atan2(-_prePosTang.x, -_prePosTang.z);
+      racer.slopePitch = Math.asin(THREE.MathUtils.clamp(_prePosTang.y, -0.42, 0.42));
+      racer.rig.root.visible = true;
+      racer.rig.root.scale.setScalar(1);
+      racer.rig.root.position.copy(racer.pos);
+      racer.rig.root.rotation.order = 'YXZ';
+      racer.rig.root.rotation.set(racer.slopePitch, racer.yaw, 0);
+    };
+
+    let playerGridSlotIdx = initialGridEntries.findIndex((e) => e.isPlayer);
+    if (playerGridSlotIdx < 0) playerGridSlotIdx = 0;
+    let usedInitialGridOrder = false;
+
+    try {
+      // Mount ONLY the player car before showing static presentation; spawn remaining AI cars in background
+      const playerBuildStartMs = nowPerf();
+
+      for (let g = 0; g < initialGridEntries.length; g++) {
+        if (g === playerGridSlotIdx) {
+          const pRacer = createRacerForEntry(initialGridEntries[g], g);
+          positionCarVisuallyAtGridSlot(pRacer, g);
+          racers.push(pRacer);
+        } else {
+          pendingAiSlots.push(g);
+        }
+      }
+      loadTiming.playerCarMs = Math.round(nowPerf() - playerBuildStartMs);
+      loadTiming.bgAiCarsCount = pendingAiSlots.length;
+      if (pendingAiSlots.length === 0) {
+        fullGridHydrated = true;
+      }
+      reportProgress(82);
     } catch (err) {
-      console.error('Failed to build 3D cars:', err);
+      console.error('Failed to build 3D player car:', err);
       onSceneErrorRef.current('Car model build failed');
-      return () => {
+      activeCleanup = () => {
         disposed = true;
+        clearPendingTimers();
         window.removeEventListener('resize', handleResize);
         resizeObserver?.disconnect();
         activeRenderer.domElement.removeEventListener('webglcontextlost', onContextLost);
+        activeRenderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
+        const disposeSet = new Set<CarRig>();
+        for (let ri = 0; ri < racers.length; ri++) disposeSet.add(racers[ri].rig);
+        for (let gi = 0; gi < builtGridRacers.length; gi++) {
+          const gr = builtGridRacers[gi];
+          if (gr) disposeSet.add(gr.rig);
+        }
+        disposeSet.forEach((rRig) => {
+          if (rRig.root.parent === scene) scene.remove(rRig.root);
+          rRig.dispose();
+        });
+        racers.length = 0;
+        racerRigsRef.current = [];
         envTex?.dispose();
         shadowTex?.dispose();
         skyGeo.dispose();
@@ -1712,27 +2165,62 @@ export const RaceViewport = memo(function RaceViewport({
         sprayGeo.dispose();
         sprayMat.dispose();
         sprayTex.dispose();
-        activeTrack.dispose();
+        releaseCachedCircuitTrack(activeTrack);
         activeRenderer.dispose();
         if (activeRenderer.domElement.parentElement === container) {
           container.removeChild(activeRenderer.domElement);
         }
       };
+      return;
     }
 
-    const carCollided: boolean[] = new Array(racers.length).fill(false);
-    const carNeedContainment: boolean[] = new Array(racers.length).fill(false);
-    const carCachedT = new Float64Array(racers.length);
-    const carCachedLat = new Float64Array(racers.length);
-    const carCachedGroundY = new Float64Array(racers.length);
-    const carPreFrameT = new Float64Array(racers.length);
-    const carPreFrameLat = new Float64Array(racers.length);
-    const carPreFrameSpeed = new Float64Array(racers.length);
-    const carPrePitBusy = new Uint8Array(racers.length);
-    const carFx = new Float32Array(racers.length);
-    const carFz = new Float32Array(racers.length);
-    const carPitBusy = new Uint8Array(racers.length);
-    const carInPitDivideZone = new Uint8Array(racers.length);
+    await yieldToPaint();
+    if (disposed) {
+      clearPendingTimers();
+      window.removeEventListener('resize', handleResize);
+      resizeObserver?.disconnect();
+      activeRenderer.domElement.removeEventListener('webglcontextlost', onContextLost);
+      activeRenderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
+      const disposeSet = new Set<CarRig>();
+      for (let ri = 0; ri < racers.length; ri++) disposeSet.add(racers[ri].rig);
+      for (let gi = 0; gi < builtGridRacers.length; gi++) {
+        const gr = builtGridRacers[gi];
+        if (gr) disposeSet.add(gr.rig);
+      }
+      disposeSet.forEach((rRig) => {
+        if (rRig.root.parent === scene) scene.remove(rRig.root);
+        rRig.dispose();
+      });
+      racers.length = 0;
+      racerRigsRef.current = [];
+      nightFillLight?.dispose();
+      envTex?.dispose();
+      shadowTex?.dispose();
+      skyGeo.dispose();
+      skyMat.dispose();
+      rainGeo.dispose();
+      rainMat.dispose();
+      sprayGeo.dispose();
+      sprayMat.dispose();
+      sprayTex.dispose();
+      releaseCachedCircuitTrack(activeTrack);
+      disposeRendererOnly();
+      return;
+    }
+
+    const carCollided: boolean[] = new Array(totalGridCount).fill(false);
+    const carNeedContainment: boolean[] = new Array(totalGridCount).fill(false);
+    const carCachedT = new Float64Array(totalGridCount);
+    const carCachedLat = new Float64Array(totalGridCount);
+    const carCachedGroundY = new Float64Array(totalGridCount);
+    const carPreFrameT = new Float64Array(totalGridCount);
+    const carPreFrameLat = new Float64Array(totalGridCount);
+    const carPreFrameSpeed = new Float64Array(totalGridCount);
+    const carPrePitBusy = new Uint8Array(totalGridCount);
+    const carFx = new Float32Array(totalGridCount);
+    const carFz = new Float32Array(totalGridCount);
+    const carPitBusy = new Uint8Array(totalGridCount);
+    const carInPitDivideZone = new Uint8Array(totalGridCount);
     const sortedRacers: RacerEntity[] = racers.slice();
     const minimapDotsPool: MinimapDot[] = racers.map((r) => ({
       id: r.id,
@@ -1759,21 +2247,16 @@ export const RaceViewport = memo(function RaceViewport({
       finishTimeMs: 0,
       bestLapMs: null,
     }));
-    const qualiRawSortPool: Array<{
-      id: string;
-      code: string;
-      name: string;
-      flagCode: string;
-      teamId: string;
-      teamName: string;
-      teamColor: string;
-      teamFlagCode: string;
-      isPlayer: boolean;
-      posted: boolean;
-      sortMs: number;
-      displayLapMs: number | null;
-    }> = [];
+    const qualiRawSortPool: QualiRawSortRow[] = [];
     const qualiStandingsPool: StandingsEntry[] = [];
+    const qualiStandingsEmitA: StandingsEntry[] = [];
+    const qualiStandingsEmitB: StandingsEntry[] = [];
+    const raceStandingsEmitA: StandingsEntry[] = [];
+    const raceStandingsEmitB: StandingsEntry[] = [];
+    const minimapDotsEmitA: MinimapDot[] = [];
+    const minimapDotsEmitB: MinimapDot[] = [];
+    let emitFlipStandings = false;
+    let emitFlipMinimap = false;
     let telemetryEmitCount = 0;
     let cachedStandingsEmission: StandingsEntry[] = [];
     let cachedMinimapDotsEmission: MinimapDot[] = [];
@@ -1862,8 +2345,11 @@ export const RaceViewport = memo(function RaceViewport({
     let formationOverspeed = false;
     let formationTireTemp = 0.28;
     let countdownTimer = 0;
+    let countdownStartTimestampMs = 0;
     let lightsCount = 0;
     let lightsOutDelay = 0.75;
+    let lastLightsSentVisible = false;
+    let lastLightsSentCount = -99;
     let raceElapsedMs = 0;
     let launchBoostTimer = 0;
     let launchStatus: 'none' | 'perfect' | 'good' | 'early' = 'none';
@@ -1871,6 +2357,8 @@ export const RaceViewport = memo(function RaceViewport({
     let raceFinished = false;
     let playerFinishCoastTimer = 0;
     let resultsCaptured = false;
+    let raceWinnerCaptured = false;
+    let raceAiWinner: { lastName: string; flagCode: string } | null = null;
     let capturedFinishStandings: StandingsEntry[] | null = null;
     let capturedRecordedLapMs = 0;
     let finishedNotified = false;
@@ -1884,6 +2372,8 @@ export const RaceViewport = memo(function RaceViewport({
     let pitVisitServiced = false;
     let lastQueuedPitCompound: TireCompoundId = settingsRef.current.tireCompound;
     let pitSwapExtended = false;
+    let manualPitDone = false;
+    let manualPitReleaseTimerSec = 0;
     let playerGear = 1;
     let activeAiDifficulty: AiDifficulty = settingsRef.current.aiDifficulty;
 
@@ -1969,7 +2459,10 @@ export const RaceViewport = memo(function RaceViewport({
       const isSoloHotlap = sessionTypeRef.current !== 'race';
       const useFormation = !isSoloHotlap && !skipFormation && enableFormationLapRef.current;
       const isTimeTrial = sessionTypeRef.current === 'timeTrial';
-      const freshGrid = buildGridEntries();
+      const freshGrid = !usedInitialGridOrder ? initialGridEntries : buildGridEntries();
+      if (fullGridHydrated) {
+        usedInitialGridOrder = true;
+      }
       const totalSamples = activeTrack.samples.length;
       const wMode = isTimeTrial ? 'dry' : settingsRef.current.weatherMode;
       const raceLaps = isSoloHotlap ? 1 : totalLapsRef.current;
@@ -2147,9 +2640,14 @@ export const RaceViewport = memo(function RaceViewport({
       const _gridRt = new THREE.Vector3();
       const _gridUp = new THREE.Vector3(0, 1, 0);
       freshGrid.forEach((entry, gridPos) => {
-        const racer = racers[gridPos];
+        const racer = fullGridHydrated
+          ? racers[gridPos]
+          : gridPos === playerGridSlotIdx
+            ? racers[0]
+            : undefined;
         if (!racer) return;
         const driver = entry.team.drivers[entry.driverIdx];
+        const liveryChanged = racer.teamId !== entry.team.id || racer.id !== driver.id;
         racer.id = driver.id;
         racer.code = driver.code;
         racer.name = driver.name;
@@ -2161,7 +2659,9 @@ export const RaceViewport = memo(function RaceViewport({
         racer.teamIndex = entry.teamIndex;
         racer.isPlayer = entry.isPlayer;
         racer.paceFactor = driver.paceFactor;
-        racer.rig.updateLivery(entry.team, driver);
+        if (liveryChanged) {
+          racer.rig.updateLivery(entry.team, driver);
+        }
 
         const row = Math.floor(gridPos / 2);
         const col = gridPos % 2 === 0 ? -1 : 1;
@@ -2265,6 +2765,9 @@ export const RaceViewport = memo(function RaceViewport({
         carNeedContainment[gridPos] = false;
         const camMode = settingsRef.current.cameraMode;
         racer.rig.setCockpitView(entry.isPlayer && camMode === 'cockpit');
+        racer.rig.setTcamRearCulled(
+          entry.isPlayer && camMode === 'tcam' && screenRef.current === 'racing'
+        );
         racer.rig.setDashboardActive(entry.isPlayer);
         racer.gridRow = row;
         racer.gridT = uBack;
@@ -2278,7 +2781,7 @@ export const RaceViewport = memo(function RaceViewport({
         racer.formationDone = false;
 
         if (entry.isPlayer) {
-          playerRacerIndex = gridPos;
+          playerRacerIndex = fullGridHydrated ? gridPos : 0;
           playerLatestT = uBack;
           playerLatestLat = lane;
           playerGridSlot.x = racer.pos.x;
@@ -2307,14 +2810,19 @@ export const RaceViewport = memo(function RaceViewport({
       formationTireTemp = 0.28;
       formationBoxGroup.visible = useFormation;
       countdownTimer = 0;
+      countdownStartTimestampMs = 0;
       lightsCount = isSoloHotlap ? -1 : 0;
       lightsOutDelay = 0.55 + Math.random() * 0.85;
+      lastLightsSentVisible = false;
+      lastLightsSentCount = -99;
       raceElapsedMs = 0;
       launchBoostTimer = 0;
       launchStatus = 'none';
       raceFinished = false;
       playerFinishCoastTimer = 0;
       resultsCaptured = false;
+      raceWinnerCaptured = false;
+      raceAiWinner = null;
       capturedFinishStandings = null;
       capturedRecordedLapMs = 0;
       finishedNotified = false;
@@ -2335,6 +2843,8 @@ export const RaceViewport = memo(function RaceViewport({
       lastQueuedPitCompound = settingsRef.current.tireCompound;
       pendingPitCompoundRef.current = settingsRef.current.tireCompound;
       pitSwapExtended = false;
+      manualPitDone = false;
+      manualPitReleaseTimerSec = 0;
       playerGear = isSoloHotlap ? 6 : 1;
       activeAiDifficulty = settingsRef.current.aiDifficulty;
 
@@ -2347,6 +2857,7 @@ export const RaceViewport = memo(function RaceViewport({
         mat.color.setHex(0x3f3f46);
         mat.emissive.setHex(0x000000);
       });
+      startLightsSyncRefRef.current?.current?.update(phase === 'countdown', 0, countdownStartTimestampMs);
       sprayAges.fill(-99);
       sprayAlphas.fill(0);
       sprayPosAttr.needsUpdate = true;
@@ -2355,9 +2866,285 @@ export const RaceViewport = memo(function RaceViewport({
       sprayPoints.visible = false;
     };
 
+    const applyPlayerStartingCompound = (compound: TireCompoundId) => {
+      const pCar = racers.find((r) => r.isPlayer) || racers[0];
+      if (!pCar) return;
+      pCar.tireCompound = compound;
+      pCar.tireWear = 0;
+      pCar.rig.setTireCompound(compound);
+      lastQueuedPitCompound = compound;
+      pendingPitCompoundRef.current = compound;
+    };
+
+    const _liveAiPt = new THREE.Vector3();
+    const _liveAiTang = new THREE.Vector3();
+    const _liveAiRt = new THREE.Vector3();
+    const _liveAiUp = new THREE.Vector3(0, 1, 0);
+    const hydrateAiSlotForLiveGrid = (racer: RacerEntity, gridPos: number) => {
+      const isSoloHotlap = sessionTypeRef.current !== 'race';
+      const raceLaps = isSoloHotlap ? 1 : totalLapsRef.current;
+      const totalSamples = activeTrack.samples.length;
+      const row = Math.floor(gridPos / 2);
+      const col = gridPos % 2 === 0 ? -1 : 1;
+      const distBack = isSoloHotlap
+        ? Math.min(115, activeTrack.totalLength * 0.03)
+        : 9 + row * 7.2 + (col === 1 ? 2.8 : 0);
+      const uBack = (((1 - distBack / activeTrack.totalLength) % 1) + 1) % 1;
+      activeTrack.curve.getPointAt(uBack, _liveAiPt);
+      activeTrack.curve.getTangentAt(uBack, _liveAiTang).normalize();
+      _liveAiRt.crossVectors(_liveAiTang, _liveAiUp).normalize();
+      const sIdx = Math.floor(uBack * totalSamples) % totalSamples;
+      const lane = isSoloHotlap ? 0 : col * 3.1;
+
+      racer.pos.copy(_liveAiPt).addScaledVector(_liveAiRt, lane);
+      racer.yaw = Math.atan2(-_liveAiTang.x, -_liveAiTang.z);
+      racer.speed = 0;
+      racer.steerAngle = 0;
+      racer.sampleIndex = sIdx;
+      racer.prevT = uBack;
+      racer.lap = 1;
+      racer.totalProgress = uBack - 1;
+      racer.laneOffset = lane;
+      racer.targetLaneOffset = lane;
+      racer.finished = false;
+      racer.finishTimeMs = 0;
+      racer.lapStartMs = 0;
+      racer.bestLapMs = null;
+      racer.lastLapMs = null;
+      racer.sectors = [null, null, null];
+      racer.bestSectors = [null, null, null];
+      racer.lastSectorIdx = 0;
+      racer.sectorStartMs = 0;
+      racer.hasCrossedStartLine = false;
+      racer.checkpointStage = 0;
+      racer.drsActive = false;
+      racer.drsBlend = 0;
+      racer.drsDetectedZone = 0;
+      racer.drsDetectedEligible = false;
+      racer.prevDrsZone = 0;
+      racer.smoothedSteerInput = 0;
+      racer.prevSpeed = 0;
+      racer.longG = 0;
+      racer.latG = 0;
+      racer.pitch = 0;
+      racer.roll = 0;
+      racer.latSpeed = 0;
+      racer.pushVx = 0;
+      racer.pushVz = 0;
+      racer.yawKnock = 0;
+      racer.slopePitch = Math.asin(THREE.MathUtils.clamp(_liveAiTang.y, -0.42, 0.42));
+      racer.slopeRoll = 0;
+      racer.tireWear = 0;
+      if (trackWetness > 0.65) {
+        racer.tireCompound = Math.random() < 0.72 ? 'wet' : 'intermediate';
+      } else if (trackWetness > 0.28) {
+        racer.tireCompound = Math.random() < 0.75 ? 'intermediate' : 'wet';
+      } else {
+        const dryPool: TireCompoundId[] = ['soft', 'medium', 'hard'];
+        racer.tireCompound = dryPool[gridPos % dryPool.length];
+      }
+      racer.rig.setTireCompound(racer.tireCompound);
+      racer.throttleLoad = 0;
+      racer.brakeLoad = 0;
+      racer.aiPitState = 'none';
+      racer.aiPitTimerSec = 0;
+      racer.aiPitTargetCompound = racer.tireCompound;
+      if (raceLaps >= 10) {
+        const winMin = raceLaps === 10 ? 4 : Math.max(4, Math.round(raceLaps * 0.34));
+        const winMax = raceLaps === 10 ? 7 : Math.min(raceLaps - 3, Math.round(raceLaps * 0.76));
+        const winSpan = Math.max(1, winMax - winMin + 1);
+        const jitter = gridPos % 2;
+        if (trackWetness > 0.28) {
+          racer.aiPlannedPitLap = winMin + (gridPos % winSpan);
+        } else if (racer.tireCompound === 'soft') {
+          racer.aiPlannedPitLap = Math.min(winMax, winMin + Math.floor(winSpan * 0.15) + jitter);
+        } else if (racer.tireCompound === 'medium') {
+          racer.aiPlannedPitLap = Math.min(winMax, winMin + Math.floor(winSpan * 0.45) + jitter);
+        } else {
+          racer.aiPlannedPitLap = Math.max(winMin, winMax - jitter);
+        }
+      } else {
+        racer.aiPlannedPitLap = null;
+      }
+      racer.aiPitPending = false;
+      racer.aiHasDonePlannedStop = false;
+      racer.aiWeatherReactLap = null;
+      racer.inPitTunnel = false;
+      racer.simSlipYawRate = 0;
+      racer.simActiveYawRate = 0;
+      racer.simPrevSteer = 0;
+      racer.aiErrorTimer = 0;
+      racer.aiErrorSpeedMult = 1;
+      racer.aiErrorLaneDelta = 0;
+      racer.aiErrorZoneCheck = -1;
+      racer.aiFinishStage = 'active';
+      racer.aiFinishTimer = 0;
+      if (racer.rig.root.parent !== scene) {
+        scene.add(racer.rig.root);
+      }
+      racer.rig.root.visible = true;
+      racer.rig.root.scale.setScalar(1);
+      racer.rig.root.position.copy(racer.pos);
+      racer.rig.root.rotation.order = 'YXZ';
+      racer.rig.root.rotation.set(racer.slopePitch, racer.yaw, 0);
+      racer.rig.setSteerAngle(0);
+      racer.rig.setSuspensionAttitude(0, 0);
+      racer.rig.setCockpitView(false);
+      racer.rig.setDashboardActive(false);
+      racer.gridRow = row;
+      racer.gridT = uBack;
+      racer.gridLane = lane;
+      racer.gridYaw = racer.yaw;
+      racer.gridX = racer.pos.x;
+      racer.gridZ = racer.pos.z;
+      racer.gridFx = -Math.sin(racer.yaw);
+      racer.gridFz = -Math.cos(racer.yaw);
+      racer.formationCheckpoint = 0;
+      racer.formationDone = false;
+
+      carCachedT[gridPos] = uBack;
+      carCachedLat[gridPos] = lane;
+      carCachedGroundY[gridPos] = _liveAiPt.y;
+      carFx[gridPos] = racer.gridFx;
+      carFz[gridPos] = racer.gridFz;
+      carPitBusy[gridPos] = 0;
+      carNeedContainment[gridPos] = false;
+    };
+
+    const finalizeFullGrid = () => {
+      if (fullGridHydrated) return;
+      const prevPlayerIdx = playerRacerIndex;
+      const pCachedT = carCachedT[prevPlayerIdx];
+      const pCachedLat = carCachedLat[prevPlayerIdx];
+      const pCachedGroundY = carCachedGroundY[prevPlayerIdx];
+      const pFx = carFx[prevPlayerIdx];
+      const pFz = carFz[prevPlayerIdx];
+      const pPitBusy = carPitBusy[prevPlayerIdx];
+      const pNeedContain = carNeedContainment[prevPlayerIdx];
+      const alreadyOnGrid = screenRef.current !== 'loading';
+
+      fullGridHydrated = true;
+      usedInitialGridOrder = true;
+      racers.length = 0;
+      sortedRacers.length = 0;
+      minimapDotsPool.length = 0;
+      raceStandingsPool.length = 0;
+      let nextPlayerIdx = 0;
+      for (let g = 0; g < initialGridEntries.length; g++) {
+        const r = builtGridRacers[g];
+        if (!r) continue;
+        if (r.isPlayer) {
+          nextPlayerIdx = racers.length;
+        } else if (alreadyOnGrid) {
+          hydrateAiSlotForLiveGrid(r, racers.length);
+        }
+        racers.push(r);
+        sortedRacers.push(r);
+        minimapDotsPool.push({
+          id: r.id,
+          x: 0,
+          y: 0,
+          isPlayer: r.isPlayer,
+          color: r.isPlayer ? '#ff2424' : '#4b5563',
+        });
+        raceStandingsPool.push({
+          id: r.id,
+          code: r.code,
+          name: r.name,
+          flagCode: r.flagCode,
+          teamId: r.teamId,
+          teamName: r.teamName,
+          teamColor: r.teamColor,
+          teamFlagCode: r.teamFlagCode,
+          position: racers.length,
+          lap: 1,
+          progress: 0,
+          gapSeconds: 0,
+          isPlayer: r.isPlayer,
+          finished: false,
+          finishTimeMs: 0,
+          bestLapMs: null,
+        });
+      }
+      playerRacerIndex = nextPlayerIdx;
+      if (alreadyOnGrid) {
+        carCachedT[nextPlayerIdx] = pCachedT;
+        carCachedLat[nextPlayerIdx] = pCachedLat;
+        carCachedGroundY[nextPlayerIdx] = pCachedGroundY;
+        carFx[nextPlayerIdx] = pFx;
+        carFz[nextPlayerIdx] = pFz;
+        carPitBusy[nextPlayerIdx] = pPitBusy;
+        carNeedContainment[nextPlayerIdx] = pNeedContain;
+        telemetryAccumulator = 0.085;
+      } else {
+        placeCarsOnGrid(false);
+        if (firstPresentationRendered) {
+          presentationDirty = true;
+        }
+      }
+      if (bgAiStartMs > 0) {
+        loadTiming.bgAiCarsMs = Math.round(nowPerf() - bgAiStartMs);
+        (window as unknown as { __fgpLastLoadTiming?: typeof loadTiming }).__fgpLastLoadTiming = {
+          ...loadTiming,
+        };
+        console.info('[RaceLoad] Background AI grid ready (ms)', {
+          bgAiCarsMs: loadTiming.bgAiCarsMs,
+          bgAiCarsCount: loadTiming.bgAiCarsCount,
+          totalRacers: racers.length,
+        });
+      }
+    };
+
+    const ensureAllAiCarsReady = () => {
+      if (fullGridHydrated || disposed) return;
+      if (bgAiTimerId) {
+        window.clearTimeout(bgAiTimerId);
+        bgAiTimerId = 0;
+      }
+      if (bgAiStartMs === 0) bgAiStartMs = nowPerf();
+      while (pendingAiSlots.length > 0) {
+        const slotIdx = pendingAiSlots.shift()!;
+        const entry = initialGridEntries[slotIdx];
+        if (!entry) continue;
+        const aiRacer = createRacerForEntry(entry, slotIdx);
+        positionCarVisuallyAtGridSlot(aiRacer, slotIdx);
+      }
+      finalizeFullGrid();
+    };
+
+    const scheduleBackgroundAiCars = () => {
+      if (disposed || fullGridHydrated || bgAiTimerId) return;
+      if (bgAiStartMs === 0) bgAiStartMs = nowPerf();
+      const paceMs = isMobileViewport ? 28 : 16;
+      const spawnNextSlice = () => {
+        bgAiTimerId = 0;
+        if (disposed || fullGridHydrated) return;
+        if (deferBgAiUntilFirstGridFrame) return;
+        const slotIdx = pendingAiSlots.shift();
+        if (slotIdx !== undefined) {
+          const entry = initialGridEntries[slotIdx];
+          if (entry) {
+            const aiRacer = createRacerForEntry(entry, slotIdx);
+            positionCarVisuallyAtGridSlot(aiRacer, slotIdx);
+          }
+        }
+        if (pendingAiSlots.length > 0) {
+          bgAiTimerId = window.setTimeout(spawnNextSlice, paceMs);
+        } else {
+          finalizeFullGrid();
+        }
+      };
+      bgAiTimerId = window.setTimeout(spawnNextSlice, paceMs);
+    };
+
+    const safePlaceCarsOnGrid = (rerollWeather = false) => {
+      ensureAllAiCarsReady();
+      placeCarsOnGrid(rerollWeather);
+    };
+
     try {
       placeCarsOnGrid(true);
-      resetRaceRef.current = placeCarsOnGrid;
+      resetRaceRef.current = safePlaceCarsOnGrid;
 
       const completeFormationToGrid = () => {
         if (phase !== 'formation') return;
@@ -2370,35 +3157,514 @@ export const RaceViewport = memo(function RaceViewport({
       if (skipFormationRef) {
         skipFormationRef.current = completeFormationToGrid;
       }
-
-      if (!isSoftwareGl) {
-        activeRenderer.compile(scene, camera);
+      if (manualPitControlRefRef.current) {
+        manualPitControlRefRef.current.current = {
+          addGunTimeSec(sec: number) {
+            if (pitState !== 'servicing' || manualPitDone) return;
+            pitTimerSec += Math.max(0, sec);
+          },
+          completeStop() {
+            if (pitState !== 'servicing') return Math.round(pitTimerSec * 1000);
+            manualPitDone = false;
+            manualPitReleaseTimerSec = 0;
+            const pCar = racers.find((r) => r.isPlayer);
+            if (pCar) {
+              pCar.tireCompound = pendingPitCompoundRef.current;
+              pCar.tireWear = 0;
+              pCar.latSpeed = 0;
+              pCar.pushVx = 0;
+              pCar.pushVz = 0;
+              pCar.yawKnock = 0;
+              pCar.simSlipYawRate = 0;
+              pCar.simActiveYawRate = 0;
+              pCar.simPrevSteer = 0;
+              pCar.rig.setTireCompound(pCar.tireCompound);
+              onPitStopCompleteRef.current(pCar.tireCompound);
+            }
+            pitState = 'released';
+            return Math.max(0, Math.round(pitTimerSec * 1000));
+          },
+          reset() {
+            manualPitDone = false;
+            manualPitReleaseTimerSec = 0;
+          },
+        };
       }
 
-      // Warm up initial preview camera & frame before signaling ready
-      const previewPt = activeTrack.curve.getPointAt(0.04);
-      const previewLook = activeTrack.curve.getPointAt(0.075);
-      camera.position.set(previewPt.x + 12, previewPt.y + 8.2, previewPt.z + 12);
-      camera.lookAt(previewLook.x, previewLook.y + 1.2, previewLook.z);
-      activeRenderer.render(scene, camera);
+      // Complete all pending AI cars in tiny non-blocking slices DURING loading so
+      // the presentation screen opens completely idle and instantly responsive.
+      const disposeOnMidLoadCancel = () => {
+        window.removeEventListener('resize', handleResize);
+        resizeObserver?.disconnect();
+        const disposeSet = new Set<CarRig>();
+        for (let ri = 0; ri < racers.length; ri++) disposeSet.add(racers[ri].rig);
+        for (let gi = 0; gi < builtGridRacers.length; gi++) {
+          const gr = builtGridRacers[gi];
+          if (gr) disposeSet.add(gr.rig);
+        }
+        disposeSet.forEach((rRig) => {
+          if (rRig.root.parent === scene) scene.remove(rRig.root);
+          rRig.dispose();
+        });
+        racers.length = 0;
+        racerRigsRef.current = [];
+        scene.remove(formationBoxGroup);
+        fBoxPadGeo.dispose();
+        fBoxPadMat.dispose();
+        fBoxLineMat.dispose();
+        fBoxSideGeo.dispose();
+        fBoxFrontGeo.dispose();
+        fBoxChevronGeo.dispose();
+        nightFillLight?.dispose();
+        envTex?.dispose();
+        shadowTex?.dispose();
+        skyGeo.dispose();
+        skyMat.dispose();
+        rainGeo.dispose();
+        rainMat.dispose();
+        sprayGeo.dispose();
+        sprayMat.dispose();
+        sprayTex.dispose();
+        releaseCachedCircuitTrack(activeTrack);
+        disposeRendererOnly();
+      };
+
+      if (pendingAiSlots.length > 0 && !fullGridHydrated) {
+        if (bgAiStartMs === 0) bgAiStartMs = nowPerf();
+        const totalAiPending = pendingAiSlots.length;
+        const aiSliceSize = isMobileViewport ? 2 : 3;
+        let aiBuiltCount = 0;
+        while (pendingAiSlots.length > 0 && !disposed) {
+          for (let s = 0; s < aiSliceSize && pendingAiSlots.length > 0; s++) {
+            const slotIdx = pendingAiSlots.shift();
+            if (slotIdx === undefined) break;
+            const entry = initialGridEntries[slotIdx];
+            if (!entry) continue;
+            const aiRacer = createRacerForEntry(entry, slotIdx);
+            positionCarVisuallyAtGridSlot(aiRacer, slotIdx);
+            aiBuiltCount++;
+          }
+          const frac = aiBuiltCount / Math.max(1, totalAiPending);
+          reportProgress(82 + Math.round(frac * 10));
+          await yieldToPaint();
+        }
+        if (disposed) {
+          disposeOnMidLoadCancel();
+          return;
+        }
+        finalizeFullGrid();
+      } else if (!isSoftwareGl && !loadTiming.trackCacheHit) {
+        await yieldToPaint();
+        if (disposed) {
+          disposeOnMidLoadCancel();
+          return;
+        }
+      }
+
+      markLoadStage('compile-scene');
+      const compileStartMs = nowPerf();
+      if (!isSoftwareGl && !loadTiming.trackCacheHit) {
+        try {
+          activeRenderer.compile(scene, camera);
+        } catch (compileErr) {
+          console.warn('[RaceLoad] Shader pre-compile warning:', compileErr);
+        }
+      }
+      loadTiming.shadersWarmupMs = Math.round(nowPerf() - compileStartMs);
+      reportProgress(94);
+      await yieldToPaint();
+      if (disposed) {
+        window.removeEventListener('resize', handleResize);
+        resizeObserver?.disconnect();
+        const disposeSet = new Set<CarRig>();
+        for (let ri = 0; ri < racers.length; ri++) disposeSet.add(racers[ri].rig);
+        for (let gi = 0; gi < builtGridRacers.length; gi++) {
+          const gr = builtGridRacers[gi];
+          if (gr) disposeSet.add(gr.rig);
+        }
+        disposeSet.forEach((rRig) => {
+          if (rRig.root.parent === scene) scene.remove(rRig.root);
+          rRig.dispose();
+        });
+        racers.length = 0;
+        racerRigsRef.current = [];
+        scene.remove(formationBoxGroup);
+        fBoxPadGeo.dispose();
+        fBoxPadMat.dispose();
+        fBoxLineMat.dispose();
+        fBoxSideGeo.dispose();
+        fBoxFrontGeo.dispose();
+        fBoxChevronGeo.dispose();
+        nightFillLight?.dispose();
+        envTex?.dispose();
+        shadowTex?.dispose();
+        skyGeo.dispose();
+        skyMat.dispose();
+        rainGeo.dispose();
+        rainMat.dispose();
+        sprayGeo.dispose();
+        sprayMat.dispose();
+        sprayTex.dispose();
+        releaseCachedCircuitTrack(activeTrack);
+        disposeRendererOnly();
+        return;
+      }
     } catch (err) {
-      console.warn('Warm-up render warning:', err);
+      console.warn('[RaceLoad] Grid/compile warning:', err);
     }
 
-    sceneReadyRef.current = true;
-    onSceneReadyRef.current();
+      // Deferred rear-view roll-hoop warmup: runs asynchronously AFTER the first visible presentation frame
+      // so shader/renderTarget warmup never blocks the loading -> track presentation transition.
+      const runDeferredRearViewWarmup = () => {
+        if (disposed || contextLost || rearViewWarmupDone || rearViewActiveRef.current) return;
+        const warmPlayer = racers[playerRacerIndex] || racers[0];
+        if (!warmPlayer) return;
+        rearViewWarmupDone = true;
 
-    const updateGantryLights = (count: number) => {
-      activeTrack.startLightsBulbs.forEach((mat, idx) => {
-        if (idx < count) {
+        let rearWarmupTarget: THREE.WebGLRenderTarget | null = null;
+        const savedFov = camera.fov;
+        const savedFar = camera.far;
+        const savedCamPos = camera.position.clone();
+        const savedCamQuat = camera.quaternion.clone();
+        const savedCamUp = camera.up.clone();
+        const savedSkyPos = skyDome.position.clone();
+        const savedSunPos = sunLight.position.clone();
+        const savedSunTargetPos = sunLight.target.position.clone();
+        const savedShadowAuto = activeRenderer.shadowMap.autoUpdate;
+        const savedCullFlags: Array<{ obj: THREE.Object3D; culled: boolean }> = [];
+
+        try {
+          const warmPreset = settingsRef.current.graphics?.preset ?? 'medium';
+          const warmBaseFar =
+            warmPreset === 'low'
+              ? isSingapore
+                ? 950
+                : 1400
+              : warmPreset === 'medium'
+                ? isSingapore
+                  ? 1250
+                  : 2000
+                : isSingapore
+                  ? 1450
+                  : 2600;
+          const warmRearFar = Math.max(420, Math.round(warmBaseFar * 0.58));
+
+          const [sunOx, sunOy, sunOz] = TRACK_LIGHTING.sunOffset;
+          sunLight.position.set(warmPlayer.pos.x + sunOx, warmPlayer.pos.y + sunOy, warmPlayer.pos.z + sunOz);
+          sunLight.target.position.copy(warmPlayer.pos);
+          sunLight.updateMatrixWorld();
+          sunLight.target.updateMatrixWorld();
+
+          _forward.set(-Math.sin(warmPlayer.yaw), 0, -Math.cos(warmPlayer.yaw));
+          _camUp.set(0, 1, 0);
+          _camPosTarget
+            .copy(warmPlayer.pos)
+            .addScaledVector(_camUp, 1.16)
+            .addScaledVector(_forward, -0.35);
+          _camLookTarget
+            .copy(warmPlayer.pos)
+            .addScaledVector(_camUp, 0.56)
+            .addScaledVector(_forward, -16.0);
+
+          warmPlayer.rig.root.traverse((obj) => {
+            savedCullFlags.push({ obj, culled: obj.frustumCulled });
+            obj.frustumCulled = false;
+          });
+
+          warmPlayer.rig.setCockpitView(false);
+          warmPlayer.rig.setTcamRearCulled(false);
+          warmPlayer.rig.root.updateMatrixWorld(true);
+          camera.fov = 74;
+          camera.far = warmRearFar;
+          camera.updateProjectionMatrix();
+          camera.up.set(0, 1, 0);
+          camera.position.copy(_camPosTarget);
+          camera.lookAt(_camLookTarget);
+          skyDome.position.set(camera.position.x, 0, camera.position.z);
+
+          const rearWarmStartMs = nowPerf();
+          activeRenderer.shadowMap.autoUpdate = false;
+          if (!isSoftwareGl && warmPreset !== 'low') {
+            rearWarmupTarget = new THREE.WebGLRenderTarget(128, 72, {
+              depthBuffer: true,
+              stencilBuffer: false,
+            });
+            activeRenderer.setRenderTarget(rearWarmupTarget);
+            activeRenderer.render(scene, camera);
+            activeRenderer.setRenderTarget(null);
+          }
+          activeRenderer.render(scene, camera);
+          loadTiming.rearWarmupMs = Math.round(nowPerf() - rearWarmStartMs);
+          (window as unknown as { __fgpLastLoadTiming?: typeof loadTiming }).__fgpLastLoadTiming = {
+            ...loadTiming,
+          };
+          console.info('[RaceLoad] Deferred rear-view warmup complete (ms)', loadTiming.rearWarmupMs);
+        } catch (err) {
+          console.warn('[RaceLoad] Deferred rear-view warmup warning:', err);
+        } finally {
+          for (let ci = 0; ci < savedCullFlags.length; ci++) {
+            savedCullFlags[ci].obj.frustumCulled = savedCullFlags[ci].culled;
+          }
+          if (rearWarmupTarget) {
+            rearWarmupTarget.dispose();
+            rearWarmupTarget = null;
+          }
+          activeRenderer.setRenderTarget(null);
+          activeRenderer.shadowMap.autoUpdate = savedShadowAuto;
+          warmPlayer.rig.setCockpitView(settingsRef.current.cameraMode === 'cockpit');
+          warmPlayer.rig.setTcamRearCulled(
+            settingsRef.current.cameraMode === 'tcam' &&
+              !rearViewActiveRef.current &&
+              screenRef.current === 'racing'
+          );
+          sunLight.position.copy(savedSunPos);
+          sunLight.target.position.copy(savedSunTargetPos);
+          sunLight.updateMatrixWorld();
+          sunLight.target.updateMatrixWorld();
+          camera.fov = savedFov;
+          camera.far = savedFar;
+          camera.up.copy(savedCamUp);
+          camera.position.copy(savedCamPos);
+          camera.quaternion.copy(savedCamQuat);
+          camera.updateProjectionMatrix();
+          skyDome.position.copy(savedSkyPos);
+          if (screenRef.current === 'loading') {
+            presentationDirty = true;
+          }
+        }
+      };
+
+      const signalPresentationReady = () => {
+        if (disposed || firstPresentationRendered) return;
+        firstPresentationRendered = true;
+        if (contextLostTimerId) {
+          window.clearTimeout(contextLostTimerId);
+          contextLostTimerId = 0;
+        }
+        loadTiming.totalToPresentationMs = Math.round(nowPerf() - loadStartMs);
+        (window as unknown as { __fgpLastLoadTiming?: typeof loadTiming }).__fgpLastLoadTiming = {
+          ...loadTiming,
+        };
+        console.info('[RaceLoad] Stage timings (ms)', { ...loadTiming });
+        markLoadStage('presentation-ready');
+        reportProgress(100);
+        sceneReadyRef.current = true;
+        onSceneReadyRef.current();
+        if (!fullGridHydrated) {
+          scheduleBackgroundAiCars();
+        }
+        // Keep presentation completely responsive: defer heavy rear-view renderTarget warmup until after grid paint
+        if (!rearViewWarmupDone) {
+          deferRearWarmupUntilAfterGrid = true;
+        }
+      };
+
+      const applyStaticPresentationCamera = () => {
+        const s0 = activeTrack.samples[0];
+        const openSide = -activeTrack.pitSide;
+        camera.up.set(0, 1, 0);
+        if (Math.abs(camera.fov - 64) > 0.05) {
+          camera.fov = 64;
+          camera.updateProjectionMatrix();
+          lastAppliedCameraFov = 64;
+        }
+        if (s0) {
+          // Elevated static diagonal view over the start/finish straight from the open side opposite pit lane
+          const px = s0.point.x + s0.tangent.x * 26 + s0.right.x * openSide * 19;
+          const py = s0.point.y + 9.5;
+          const pz = s0.point.z + s0.tangent.z * 26 + s0.right.z * openSide * 19;
+          const lx = s0.point.x - s0.tangent.x * 16;
+          const ly = s0.point.y + 1.1;
+          const lz = s0.point.z - s0.tangent.z * 16;
+          camera.position.set(px, py, pz);
+          camera.lookAt(lx, ly, lz);
+        } else {
+          const previewPt = activeTrack.curve.getPointAt(0.03);
+          const previewLook = activeTrack.curve.getPointAt(0.985);
+          camera.position.set(previewPt.x + openSide * 16, previewPt.y + 9.5, previewPt.z + 16);
+          camera.lookAt(previewLook.x, previewLook.y + 1.1, previewLook.z);
+        }
+        skyDome.position.set(camera.position.x, 0, camera.position.z);
+      };
+
+      // Position static presentation camera cleanly before entering loop (never block transition on heavy rear warmup)
+      try {
+        handleResize();
+        applyStaticPresentationCamera();
+      } catch (err) {
+        console.warn('[RaceLoad] Preview camera setup warning:', err);
+      }
+
+      markLoadStage('setup-loop');
+      if (disposed) {
+        window.removeEventListener('resize', handleResize);
+        resizeObserver?.disconnect();
+        for (let ri = 0; ri < racers.length; ri++) {
+          const rRig = racers[ri].rig;
+          if (rRig.root.parent === scene) scene.remove(rRig.root);
+          rRig.dispose();
+        }
+        racers.length = 0;
+        racerRigsRef.current = [];
+        scene.remove(formationBoxGroup);
+        fBoxPadGeo.dispose();
+        fBoxPadMat.dispose();
+        fBoxLineMat.dispose();
+        fBoxSideGeo.dispose();
+        fBoxFrontGeo.dispose();
+        fBoxChevronGeo.dispose();
+        nightFillLight?.dispose();
+        envTex?.dispose();
+        shadowTex?.dispose();
+        skyGeo.dispose();
+        skyMat.dispose();
+        rainGeo.dispose();
+        rainMat.dispose();
+        sprayGeo.dispose();
+        sprayMat.dispose();
+        sprayTex.dispose();
+        releaseCachedCircuitTrack(activeTrack);
+        disposeRendererOnly();
+        return;
+      }
+
+    const syncStartLights = (activePhase: typeof phase, count: number) => {
+      const visible = activePhase === 'countdown';
+      const safeCount = visible ? count : 0;
+      const bulbs = activeTrack.startLightsBulbs;
+      for (let idx = 0; idx < bulbs.length; idx++) {
+        const mat = bulbs[idx];
+        if (idx < safeCount) {
           mat.color.setHex(0xef4444);
           mat.emissive.setHex(0xdc2626);
         } else {
           mat.color.setHex(0x3f3f46);
           mat.emissive.setHex(0x000000);
         }
-      });
+      }
+      startLightsSyncRefRef.current?.current?.update(
+        visible,
+        safeCount,
+        countdownStartTimestampMs
+      );
+      if (visible !== lastLightsSentVisible || safeCount !== lastLightsSentCount) {
+        lastLightsSentVisible = visible;
+        lastLightsSentCount = safeCount;
+        telemetryAccumulator = 0.085;
+      }
     };
+
+    if (syncPreRaceCompoundRefRef.current) {
+      syncPreRaceCompoundRefRef.current.current = (compound: TireCompoundId) => {
+        if (disposed) return;
+        try {
+          applyPlayerStartingCompound(compound);
+        } catch (err) {
+          console.warn('[RaceLoad] Pre-race tire sync warning:', err);
+        }
+      };
+    }
+
+    if (startFromPresentationRefRef.current) {
+      startFromPresentationRefRef.current.current = () => {
+        if (disposed || contextLost || !sceneReadyRef.current) return false;
+        try {
+          // Pause pending background work until the first grid frame paints cleanly
+          if (bgAiTimerId) {
+            window.clearTimeout(bgAiTimerId);
+            bgAiTimerId = 0;
+          }
+          if (!fullGridHydrated) {
+            deferBgAiUntilFirstGridFrame = true;
+          }
+          if (rearWarmupRafId) {
+            cancelAnimationFrame(rearWarmupRafId);
+            rearWarmupRafId = 0;
+          }
+          if (rearWarmupTimerId) {
+            window.clearTimeout(rearWarmupTimerId);
+            rearWarmupTimerId = 0;
+          }
+          if (!rearViewWarmupDone) {
+            deferRearWarmupUntilAfterGrid = true;
+          }
+
+          enteredFromPresentationSeedRef.current = raceSeedRef.current;
+
+          const isSoloHotlap = sessionTypeRef.current !== 'race';
+          const useFormation = !isSoloHotlap && enableFormationLapRef.current;
+          phase = isSoloHotlap ? 'racing' : useFormation ? 'formation' : 'countdown';
+          lightsCount = isSoloHotlap ? -1 : 0;
+          countdownTimer = 0;
+          countdownStartTimestampMs = phase === 'countdown' ? performance.now() : 0;
+          lightsOutDelay = 0.55 + Math.random() * 0.85;
+          lastLightsSentVisible = false;
+          lastLightsSentCount = -99;
+          raceElapsedMs = 0;
+          launchBoostTimer = 0;
+          launchStatus = 'none';
+          raceFinished = false;
+          playerFinishCoastTimer = 0;
+          resultsCaptured = false;
+          raceWinnerCaptured = false;
+          raceAiWinner = null;
+          capturedFinishStandings = null;
+          capturedRecordedLapMs = 0;
+          finishedNotified = false;
+          formationElapsedSec = 0;
+          formationCheckpoint = 0;
+          formationApproachingBox = false;
+          formationInBox = false;
+          formationInBoxHoldTimer = 0;
+          formationOverspeed = false;
+          formationTireTemp = 0.28;
+          formationBoxGroup.visible = useFormation;
+          pitState = 'track';
+          pitTimerSec = 0;
+          pitTargetSec = PIT_STOP_DURATION_SEC;
+          pitVisitServiced = false;
+          pitSwapExtended = false;
+          manualPitDone = false;
+          manualPitReleaseTimerSec = 0;
+          playerGear = isSoloHotlap ? 6 : 1;
+          activeAiDifficulty = settingsRef.current.aiDifficulty;
+          cameraInitialized = false;
+          camAccelSmoothG = 0;
+          telemetryAccumulator = 0.085;
+          firstGridFrameRendered = false;
+
+          // Flip camera/HUD/lights state immediately; defer compound material & 2D dashboard canvas work to next frame
+          const pCar = racers[playerRacerIndex] || racers[0];
+          if (pCar) {
+            pCar.rig.setCockpitView(settingsRef.current.cameraMode === 'cockpit');
+            pCar.rig.setTcamRearCulled(
+              settingsRef.current.cameraMode === 'tcam' && !rearViewActiveRef.current
+            );
+            pCar.rig.setDashboardActive(true);
+          }
+
+          inputRef.current.throttle = false;
+          inputRef.current.brake = false;
+          inputRef.current.steerTarget = 0;
+          inputRef.current.drsRequested = false;
+
+          syncStartLights(phase, 0);
+          screenRef.current = 'racing';
+          if (lastAppliedRaceShadows && !rearViewActiveRef.current) {
+            activeRenderer.shadowMap.autoUpdate = true;
+            sunLight.shadow.needsUpdate = true;
+          }
+          lastRaceTickMs = 0;
+          postStartVisualSyncPending = true;
+          deferRaceAudioUnlockUntilAfterGrid = true;
+          clock.getDelta();
+          return true;
+        } catch (err) {
+          console.warn('[RaceStart] Immediate presentation -> grid start warning:', err);
+          return false;
+        }
+      };
+    }
 
     const updateLapProgress = (racer: RacerEntity, newT: number) => {
       const prevT = racer.prevT;
@@ -2460,6 +3726,18 @@ export const RaceViewport = memo(function RaceViewport({
           if (racer.lap >= effectiveTotalLaps) {
             racer.finished = true;
             racer.finishTimeMs = raceElapsedMs;
+            if (!raceWinnerCaptured && sessionTypeRef.current === 'race') {
+              raceWinnerCaptured = true;
+              if (!racer.isPlayer) {
+                const nameParts = racer.name.trim().split(/\s+/);
+                const lastName = (nameParts[nameParts.length - 1] || racer.name).toUpperCase();
+                raceAiWinner = {
+                  lastName,
+                  flagCode: racer.flagCode,
+                };
+                telemetryAccumulator = 0.085;
+              }
+            }
             if (!racer.isPlayer && racer.aiFinishStage === 'active') {
               racer.aiFinishStage = 'coasting';
               racer.aiFinishTimer = 0;
@@ -2493,7 +3771,6 @@ export const RaceViewport = memo(function RaceViewport({
     };
 
     const clock = new THREE.Clock();
-    let loadingSweepT = 0.04;
     let lastAppliedResetToken = steerResetTokenRef.current;
 
     resetPlayerSteerRef.current = () => {
@@ -2786,12 +4063,44 @@ export const RaceViewport = memo(function RaceViewport({
         drsDetectionAtSample[detectIdx] = zone.zoneId;
       }
     }
-    const carFrameStartSampleIdx = new Int16Array(Math.max(1, racers.length));
+    const carFrameStartSampleIdx = new Int16Array(Math.max(1, totalGridCount));
 
     let lastAppliedRaceResScale = settingsRef.current.graphics?.resolutionScale ?? 'normal';
     let lastAppliedRaceShadows = !isSoftwareGl && (settingsRef.current.graphics?.shadowsEnabled ?? true);
     let lastAppliedRacePreset = settingsRef.current.graphics?.preset ?? 'medium';
     let lastRaceTickMs = 0;
+    let rearViewFrameCount = 0;
+    let rearViewProjectionDirty = false;
+    let rearViewFirstDebugLogged = false;
+    let rearViewDebugFrameStartMs = 0;
+    let packedOptFrameCount = 0;
+
+    // Zero-GC 1D track-sector spatial hash for fast AI proximity & collision broadphase
+    const TRACK_HASH_BUCKETS = 32;
+    const carHashHead = new Int16Array(TRACK_HASH_BUCKETS);
+    const carHashNext = new Int16Array(Math.max(1, totalGridCount));
+    const carHashBucket = new Int16Array(Math.max(1, totalGridCount));
+    const preHashHead = new Int16Array(TRACK_HASH_BUCKETS);
+    const preHashNext = new Int16Array(Math.max(1, totalGridCount));
+    const preHashBucket = new Int16Array(Math.max(1, totalGridCount));
+    const hashBucketForT = (tVal: number) => {
+      const wrapped = ((tVal % 1) + 1) % 1;
+      const b = Math.floor(wrapped * TRACK_HASH_BUCKETS);
+      return b >= TRACK_HASH_BUCKETS ? TRACK_HASH_BUCKETS - 1 : b;
+    };
+    const resolveBaseCameraFar = (preset: string) =>
+      preset === 'low'
+        ? isSingapore
+          ? 950
+          : 1400
+        : preset === 'medium'
+          ? isSingapore
+            ? 1250
+            : 2000
+          : isSingapore
+            ? 1450
+            : 2600;
+    let baseCameraFar = resolveBaseCameraFar(lastAppliedRacePreset);
 
     // Initial shadow, draw distance & particle state match
     if (!lastAppliedRaceShadows) {
@@ -2799,18 +4108,7 @@ export const RaceViewport = memo(function RaceViewport({
       activeRenderer.shadowMap.autoUpdate = false;
       sunLight.castShadow = false;
     }
-    camera.far =
-      lastAppliedRacePreset === 'low'
-        ? isSingapore
-          ? 950
-          : 1400
-        : lastAppliedRacePreset === 'medium'
-          ? isSingapore
-            ? 1250
-            : 2000
-          : isSingapore
-            ? 1450
-            : 2600;
+    camera.far = baseCameraFar;
     camera.updateProjectionMatrix();
     rainGeo.setDrawRange(
       0,
@@ -2819,6 +4117,10 @@ export const RaceViewport = memo(function RaceViewport({
 
     const tick = () => {
       if (disposed) return;
+      if (contextLost) {
+        frameId = requestAnimationFrame(tick);
+        return;
+      }
 
       const gfx = settingsRef.current.graphics;
       const activePreset = gfx?.preset ?? 'medium';
@@ -2826,7 +4128,9 @@ export const RaceViewport = memo(function RaceViewport({
       const activeShadows = !isSoftwareGl && (gfx?.shadowsEnabled ?? true);
       const fpsLimit = gfx?.fpsLimit ?? 60;
 
-      if (!isSoftwareGl && fpsLimit === 30) {
+      const bypassCapForFirstGrid =
+        screenRef.current === 'racing' && !firstGridFrameRendered;
+      if (!isSoftwareGl && fpsLimit === 30 && !bypassCapForFirstGrid) {
         const nowTick = performance.now();
         if (nowTick - lastRaceTickMs < 32.0) {
           frameId = requestAnimationFrame(tick);
@@ -2860,18 +4164,10 @@ export const RaceViewport = memo(function RaceViewport({
       // Apply live preset draw distance & rain particle budget
       if (activePreset !== lastAppliedRacePreset) {
         lastAppliedRacePreset = activePreset;
-        camera.far =
-          activePreset === 'low'
-            ? isSingapore
-              ? 950
-              : 1400
-            : activePreset === 'medium'
-              ? isSingapore
-                ? 1250
-                : 2000
-              : isSingapore
-                ? 1450
-                : 2600;
+        baseCameraFar = resolveBaseCameraFar(activePreset);
+        camera.far = prevRearViewRef.current
+          ? Math.max(420, Math.round(baseCameraFar * 0.58))
+          : baseCameraFar;
         camera.updateProjectionMatrix();
         rainGeo.setDrawRange(
           0,
@@ -2883,18 +4179,33 @@ export const RaceViewport = memo(function RaceViewport({
         const dt = Math.min(clock.getDelta(), 0.05);
         const currScreen = screenRef.current;
         const canRunRaceAudio =
-          sceneReadyRef.current && currScreen === 'racing' && !pausedRef.current;
+          sceneReadyRef.current &&
+          currScreen === 'racing' &&
+          !pausedRef.current &&
+          !deferRaceAudioUnlockUntilAfterGrid;
         raceAudio.setRaceActive(canRunRaceAudio);
 
         if (currScreen === 'loading' || !sceneReadyRef.current) {
-          // Cinematic track preview flight (follows Red Bull Ring elevation cleanly)
-          loadingSweepT = (loadingSweepT + dt * 0.025) % 1;
-          const p = activeTrack.curve.getPointAt(loadingSweepT);
-          const lookAhead = activeTrack.curve.getPointAt((loadingSweepT + 0.03) % 1);
-          camera.position.set(p.x + 14, p.y + 8.5, p.z + 14);
-          camera.lookAt(lookAhead.x, lookAhead.y + 1.2, lookAhead.z);
-          raceAudio.updateEngine(4000, 0, false);
-          activeRenderer.render(scene, camera);
+          // Static elevated presentation frame: keep shadow autoUpdate paused so no wasted shadow passes run
+          if (activeRenderer.shadowMap.autoUpdate) {
+            activeRenderer.shadowMap.autoUpdate = false;
+          }
+          if (!firstPresentationRendered || presentationDirty) {
+            if (Math.abs(camera.far - baseCameraFar) > 0.5) {
+              camera.far = baseCameraFar;
+              camera.updateProjectionMatrix();
+            }
+            applyStaticPresentationCamera();
+            raceAudio.updateEngine(4000, 0, false);
+            if (lastAppliedRaceShadows) {
+              sunLight.shadow.needsUpdate = true;
+            }
+            const presRenderStartMs = nowPerf();
+            activeRenderer.render(scene, camera);
+            loadTiming.presentationMountMs = Math.round(nowPerf() - presRenderStartMs);
+            presentationDirty = false;
+            signalPresentationReady();
+          }
         } else {
           const player = racers[playerRacerIndex] || racers[0];
           if (player) {
@@ -2990,17 +4301,28 @@ export const RaceViewport = memo(function RaceViewport({
                 fBoxLineMat.color.setHex(boxColor);
                 fBoxLineMat.opacity = formationInBox ? 0.98 : 0.58 + pulse * 0.36;
               } else if (phase === 'countdown') {
+                if (countdownStartTimestampMs === 0) {
+                  countdownStartTimestampMs = performance.now() - countdownTimer * 1000;
+                }
                 countdownTimer += dt;
                 const nextLight = Math.min(5, Math.floor(countdownTimer / 0.85));
                 if (nextLight > lightsCount) {
                   lightsCount = nextLight;
-                  updateGantryLights(lightsCount);
+                  syncStartLights(phase, lightsCount);
                   raceAudio.playLightBeep(false);
+                } else {
+                  // Ensure HUD stays locked to exact gantry state even on the very first mounted frame
+                  startLightsSyncRefRef.current?.current?.update(
+                    true,
+                    lightsCount,
+                    countdownStartTimestampMs
+                  );
                 }
                 if (countdownTimer >= 5 * 0.85 + lightsOutDelay) {
                   phase = 'racing';
                   lightsCount = -1;
-                  updateGantryLights(0);
+                  countdownStartTimestampMs = 0;
+                  syncStartLights(phase, 0);
                   raceAudio.playLightBeep(true);
                   if (inputRef.current.throttle) {
                     launchStatus = 'early';
@@ -3031,11 +4353,17 @@ export const RaceViewport = memo(function RaceViewport({
           // 2. Step Physics for All 20 Cars (real-time track displacement scaled equally for Player & AI)
           const totalSamples = activeTrack.samples.length;
           const physDt = dt * TRACK_DISPLACEMENT_SCALE;
+          preHashHead.fill(-1);
           for (let snapIdx = 0; snapIdx < racers.length; snapIdx++) {
-            carPreFrameT[snapIdx] = carCachedT[snapIdx];
+            const snapT = carCachedT[snapIdx];
+            carPreFrameT[snapIdx] = snapT;
             carPreFrameLat[snapIdx] = carCachedLat[snapIdx];
             carPreFrameSpeed[snapIdx] = racers[snapIdx].speed;
             carPrePitBusy[snapIdx] = carPitBusy[snapIdx];
+            const bk = hashBucketForT(snapT);
+            preHashBucket[snapIdx] = bk;
+            preHashNext[snapIdx] = preHashHead[bk];
+            preHashHead[bk] = snapIdx;
           }
           const AI_POST_FINISH_COAST_SEC = 2.0;
           const AI_POST_FINISH_FADE_SEC = 1.0;
@@ -3144,6 +4472,8 @@ export const RaceViewport = memo(function RaceViewport({
                 pitTargetSec = PIT_STOP_DURATION_SEC;
                 pitVisitServiced = false;
                 pitSwapExtended = false;
+                manualPitDone = false;
+                manualPitReleaseTimerSec = 0;
               } else {
                 car.drsActive = false;
                 car.drsBlend = THREE.MathUtils.damp(car.drsBlend, 0, 7.5, dt);
@@ -3151,6 +4481,8 @@ export const RaceViewport = memo(function RaceViewport({
                   pitState = pitVisitServiced ? 'released' : 'limiter';
                   lastQueuedPitCompound = pendingPitCompoundRef.current;
                   pitSwapExtended = false;
+                  manualPitDone = false;
+                  manualPitReleaseTimerSec = 0;
                 }
                 const targetBox =
                   activeTrack.pitBoxes[selectedTeamIdxRef.current] || activeTrack.pitBoxes[0];
@@ -3167,6 +4499,8 @@ export const RaceViewport = memo(function RaceViewport({
                     pitTargetSec = PIT_STOP_DURATION_SEC;
                     pitVisitServiced = true;
                     pitSwapExtended = false;
+                    manualPitDone = false;
+                    manualPitReleaseTimerSec = 0;
                     lastQueuedPitCompound = pendingPitCompoundRef.current;
                     car.speed = 0;
                     car.latSpeed = 0;
@@ -3211,7 +4545,8 @@ export const RaceViewport = memo(function RaceViewport({
                   );
                 }
 
-                if (pendingPitCompoundRef.current !== lastQueuedPitCompound) {
+                const isManualPit = (settingsRef.current.pitStopMode ?? 'auto') === 'manual';
+                if (!isManualPit && pendingPitCompoundRef.current !== lastQueuedPitCompound) {
                   lastQueuedPitCompound = pendingPitCompoundRef.current;
                   if (pitTargetSec - pitTimerSec < 0.85 && !pitSwapExtended) {
                     pitTargetSec = pitTimerSec + 0.85;
@@ -3219,7 +4554,11 @@ export const RaceViewport = memo(function RaceViewport({
                   }
                 }
 
-                pitTimerSec += dt;
+                if (!manualPitDone) {
+                  pitTimerSec += dt;
+                } else {
+                  manualPitReleaseTimerSec -= dt;
+                }
                 playerGear = 1;
                 raceAudio.updateEngine(
                   5800 + Math.sin(raceElapsedMs * 0.03) * 350,
@@ -3240,7 +4579,13 @@ export const RaceViewport = memo(function RaceViewport({
                 playerLatestT = proj.t;
                 playerLatestLat = proj.lateralOffset;
 
-                if (pitTimerSec >= pitTargetSec) {
+                if (manualPitDone) {
+                  if (manualPitReleaseTimerSec <= 0) {
+                    manualPitDone = false;
+                    manualPitReleaseTimerSec = 0;
+                    pitState = 'released';
+                  }
+                } else if (!isManualPit && pitTimerSec >= pitTargetSec) {
                   pitTimerSec = pitTargetSec;
                   car.tireCompound = pendingPitCompoundRef.current;
                   car.tireWear = 0;
@@ -5346,15 +6691,18 @@ export const RaceViewport = memo(function RaceViewport({
               const sideGuardDist = launchHold > 0.25 ? 2.45 : 3.75;
               const trackLen = activeTrack.totalLength;
 
-              for (let j = 0; j < racers.length; j++) {
-                if (j === i || carPrePitBusy[j] || racers[j].inPitTunnel) continue;
-                const other = racers[j];
-                if (other.aiPitState === 'servicing' || (!other.isPlayer && other.finished)) continue;
+              const aiBaseBucket = preHashBucket[i];
+              for (let bOff = -1; bOff <= 2; bOff++) {
+                const bk = (aiBaseBucket + bOff + TRACK_HASH_BUCKETS) % TRACK_HASH_BUCKETS;
+                for (let j = preHashHead[bk]; j !== -1; j = preHashNext[j]) {
+                  if (j === i || carPrePitBusy[j] || racers[j].inPitTunnel) continue;
+                  const other = racers[j];
+                  if (other.aiPitState === 'servicing' || (!other.isPlayer && other.finished)) continue;
 
-                let tDelta = carPreFrameT[j] - preT;
-                if (tDelta < -0.5) tDelta += 1;
-                else if (tDelta > 0.5) tDelta -= 1;
-                const trackAheadM = tDelta * trackLen;
+                  let tDelta = carPreFrameT[j] - preT;
+                  if (tDelta < -0.5) tDelta += 1;
+                  else if (tDelta > 0.5) tDelta -= 1;
+                  const trackAheadM = tDelta * trackLen;
 
                 if (trackAheadM < -5.8 || trackAheadM > 92.0) continue;
 
@@ -5523,6 +6871,7 @@ export const RaceViewport = memo(function RaceViewport({
                       }
                     }
                   }
+                }
                 }
               }
 
@@ -6007,21 +7356,7 @@ export const RaceViewport = memo(function RaceViewport({
               ? resolveSimPhysics(settingsRef.current.simPhysics).suspensionStiffness
               : 1.0;
             const simSuspInv = 1 / Math.max(0.55, simSuspCfg);
-            const accelPitchFactor = simTransferScale ? 0.00095 * simSuspInv : 0.00105;
-            const brakePitchFactor = simTransferScale ? 0.0054 * simSuspInv : 0.0085;
-            const accelLiftSpeedRamp = THREE.MathUtils.smoothstep(Math.abs(car.speed), 1.5, 16.0);
-            const rawTargetPitch = isStandstill
-              ? 0
-              : car.longG >= 0
-                ? Math.min(
-                    simTransferScale ? 0.0022 * simSuspInv : 0.0024,
-                    car.longG * accelPitchFactor
-                  ) * accelLiftSpeedRamp
-                : Math.max(
-                    simTransferScale ? -0.021 * simSuspInv : -0.022,
-                    car.longG * brakePitchFactor
-                  );
-            const targetPitch = rawTargetPitch;
+            // Acceleration/braking chassis pitch disabled (keep lateral cornering roll & full physics intact)
             const targetRoll = isStandstill
               ? 0
               : THREE.MathUtils.clamp(
@@ -6029,20 +7364,7 @@ export const RaceViewport = memo(function RaceViewport({
                   simTransferScale ? -0.0088 * simSuspInv : -0.009,
                   simTransferScale ? 0.0088 * simSuspInv : 0.009
                 );
-            const isPitchingNoseUp = targetPitch > 0 && targetPitch > car.pitch;
-            const pitchDamp = isStandstill
-              ? 18
-              : isPitchingNoseUp
-                ? simTransferScale
-                  ? 6.8 * simSuspCfg
-                  : 6.5
-                : simTransferScale
-                  ? 22.0 * simSuspCfg
-                  : 18;
-            car.pitch = THREE.MathUtils.damp(car.pitch, targetPitch, pitchDamp, dt);
-            if (isStandstill && Math.abs(car.pitch) < 0.00008) {
-              car.pitch = 0;
-            }
+            car.pitch = 0;
             car.roll = THREE.MathUtils.damp(
               car.roll,
               targetRoll,
@@ -6057,10 +7379,15 @@ export const RaceViewport = memo(function RaceViewport({
           // 3. Physical 2D OBB Car-to-Car Collisions (2-Pass Separation + Momentum & Bounce, Zero Sticking)
           if (phase === 'racing' || phase === 'formation') {
             carCollided.fill(false);
+            carHashHead.fill(-1);
             for (let i = 0; i < racers.length; i++) {
               const tVal = carCachedT[i];
               const pVal = tVal > 0.5 ? tVal - 1 : tVal;
               carInPitDivideZone[i] = pVal >= -0.056 && pVal <= 0.040 ? 1 : 0;
+              const cb = hashBucketForT(tVal);
+              carHashBucket[i] = cb;
+              carHashNext[i] = carHashHead[cb];
+              carHashHead[cb] = i;
             }
             for (let iter = 0; iter < 2; iter++) {
               let anyCollisionThisPass = false;
@@ -6078,17 +7405,21 @@ export const RaceViewport = memo(function RaceViewport({
                 const faz = carFz[i];
                 const rax = -faz;
                 const raz = fax;
+                const baseBucket = carHashBucket[i];
 
-                for (let j = i + 1; j < racers.length; j++) {
-                  const b = racers[j];
-                  // Pit-lane, servicing, finished AI & parked formation cars pass cleanly without blocking or piling up
-                  if (
-                    b.aiPitState === 'servicing' ||
-                    (!b.isPlayer && b.finished) ||
-                    (phase === 'formation' && b.formationDone)
-                  ) {
-                    continue;
-                  }
+                for (let bOff = -1; bOff <= 1; bOff++) {
+                  const bk = (baseBucket + bOff + TRACK_HASH_BUCKETS) % TRACK_HASH_BUCKETS;
+                  for (let j = carHashHead[bk]; j !== -1; j = carHashNext[j]) {
+                    if (j <= i) continue;
+                    const b = racers[j];
+                    // Pit-lane, servicing, finished AI & parked formation cars pass cleanly without blocking or piling up
+                    if (
+                      b.aiPitState === 'servicing' ||
+                      (!b.isPlayer && b.finished) ||
+                      (phase === 'formation' && b.formationDone)
+                    ) {
+                      continue;
+                    }
                   if (a.inPitTunnel !== b.inPitTunnel) continue;
                   if (aInPit || (carPitBusy[j] && isOnPitSide(carCachedLat[j], 13.5))) {
                     continue;
@@ -6246,6 +7577,7 @@ export const RaceViewport = memo(function RaceViewport({
                       );
                     }
                   }
+                }
                 }
               }
               if (!anyCollisionThisPass) break;
@@ -6461,11 +7793,22 @@ export const RaceViewport = memo(function RaceViewport({
             resetPhotoCameraToPlayer();
             lastPhotoResetToken = photoResetTokenRef.current;
             player.rig.setCockpitView(false);
+            player.rig.setTcamRearCulled(false);
+            if (camera.far !== baseCameraFar) {
+              camera.far = baseCameraFar;
+              camera.updateProjectionMatrix();
+            }
+            if (lastAppliedRaceShadows && !activeRenderer.shadowMap.autoUpdate) {
+              activeRenderer.shadowMap.autoUpdate = true;
+              sunLight.shadow.needsUpdate = true;
+            }
           } else {
-            const restoreCockpit =
-              (tcamPreviewActiveRef.current ? 'tcam' : settingsRef.current.cameraMode) ===
-                'cockpit' && !rearViewActiveRef.current;
+            const restoreCamMode = tcamPreviewActiveRef.current
+              ? 'tcam'
+              : settingsRef.current.cameraMode;
+            const restoreCockpit = restoreCamMode === 'cockpit' && !rearViewActiveRef.current;
             player.rig.setCockpitView(restoreCockpit);
+            player.rig.setTcamRearCulled(restoreCamMode === 'tcam' && !rearViewActiveRef.current);
             cameraInitialized = false;
             lastAppliedCameraFov = -1;
           }
@@ -6524,12 +7867,40 @@ export const RaceViewport = memo(function RaceViewport({
         if (camMode !== prevCameraModeRef.current) {
           prevCameraModeRef.current = camMode;
           player.rig.setCockpitView(camMode === 'cockpit');
+          player.rig.setTcamRearCulled(camMode === 'tcam' && !isRearView);
           cameraInitialized = false;
         }
         if (isRearView !== prevRearViewRef.current) {
+          if (isRearView && !rearViewFirstDebugLogged && typeof performance !== 'undefined') {
+            rearViewDebugFrameStartMs = performance.now();
+          }
           prevRearViewRef.current = isRearView;
           player.rig.setCockpitView(camMode === 'cockpit' && !isRearView);
+          player.rig.setTcamRearCulled(camMode === 'tcam' && !isRearView);
           cameraInitialized = false;
+          rearViewFrameCount = 0;
+          rearViewProjectionDirty = true;
+          const nextFar = isRearView
+            ? Math.max(420, Math.round(baseCameraFar * 0.58))
+            : baseCameraFar;
+          if (camera.far !== nextFar) {
+            camera.far = nextFar;
+          }
+          if (lastAppliedRaceShadows) {
+            if (isRearView) {
+              // Reuse the live shadow map on the press frame to prevent any first-frame GPU stall
+              activeRenderer.shadowMap.autoUpdate = false;
+            } else {
+              activeRenderer.shadowMap.autoUpdate = true;
+              sunLight.shadow.needsUpdate = true;
+            }
+          }
+        }
+        if (isRearView && lastAppliedRaceShadows) {
+          rearViewFrameCount++;
+          if (rearViewFrameCount % 3 === 0) {
+            sunLight.shadow.needsUpdate = true;
+          }
         }
 
         _forward.set(-Math.sin(player.yaw), 0, -Math.cos(player.yaw));
@@ -6731,13 +8102,15 @@ export const RaceViewport = memo(function RaceViewport({
           camera.lookAt(_camLookTarget);
         }
 
-        const nextFov = cameraMotion
-          ? THREE.MathUtils.damp(camera.fov, targetFov, 5.5, dt)
-          : targetFov;
-        if (Math.abs(nextFov - lastAppliedCameraFov) > 0.005) {
+        const nextFov =
+          !cameraMotion || rearViewProjectionDirty || isRearView
+            ? targetFov
+            : THREE.MathUtils.damp(camera.fov, targetFov, 5.5, dt);
+        if (rearViewProjectionDirty || Math.abs(nextFov - lastAppliedCameraFov) > 0.005) {
           camera.fov = nextFov;
           camera.updateProjectionMatrix();
           lastAppliedCameraFov = nextFov;
+          rearViewProjectionDirty = false;
         } else if (camera.fov !== nextFov) {
           camera.fov = nextFov;
         }
@@ -6791,6 +8164,9 @@ export const RaceViewport = memo(function RaceViewport({
         } else if (!pausedRef.current && currScreen !== 'results') {
           const camX = camera.position.x;
           const camZ = camera.position.z;
+          const sprayPreset = settingsRef.current.graphics?.preset ?? 'medium';
+          const maxActiveSprayCars =
+            sprayPreset === 'low' ? 4 : sprayPreset === 'medium' ? 7 : MAX_SPRAY_CARS;
           const carCount = Math.min(MAX_SPRAY_CARS, racers.length);
           let activeSprayCars = 0;
           for (let i = 0; i < carCount; i++) {
@@ -6799,10 +8175,11 @@ export const RaceViewport = memo(function RaceViewport({
             const cdx = car.pos.x - camX;
             const cdz = car.pos.z - camZ;
             const activeForCar =
+              (car.isPlayer || activeSprayCars < maxActiveSprayCars) &&
               (car.isPlayer ||
                 (car.aiFinishStage !== 'retired' && car.aiFinishStage !== 'fading')) &&
               car.speed > 12 &&
-              cdx * cdx + cdz * cdz < 16500;
+              cdx * cdx + cdz * cdz < (isMobileViewport ? 10500 : 14500);
             const baseIdx = i * SPRAY_PER_CAR;
 
             if (!activeForCar) {
@@ -6899,6 +8276,30 @@ export const RaceViewport = memo(function RaceViewport({
             const [sunOx, sunOy, sunOz] = TRACK_LIGHTING.sunOffset;
             sunLight.position.set(player.pos.x + sunOx, player.pos.y + sunOy, player.pos.z + sunOz);
             sunLight.target.position.copy(player.pos);
+          }
+          // Distance-based dynamic castShadow culling for packed starts (zero material cloning)
+          packedOptFrameCount++;
+          if (lastAppliedRaceShadows && (packedOptFrameCount & 3) === 1) {
+            const shPreset = settingsRef.current.graphics?.preset ?? 'medium';
+            const maxAiCasters = shPreset === 'low' ? 0 : shPreset === 'medium' ? 5 : 10;
+            const maxDistSq = shPreset === 'low' ? 0 : shPreset === 'medium' ? 676 : 2304;
+            let aiCastersUsed = 0;
+            for (let si = 0; si < racers.length; si++) {
+              const rc = racers[si];
+              if (rc.isPlayer) {
+                rc.rig.setCastShadow(true);
+                continue;
+              }
+              if (aiCastersUsed >= maxAiCasters || !rc.rig.root.visible) {
+                rc.rig.setCastShadow(false);
+                continue;
+              }
+              const sdx = rc.pos.x - player.pos.x;
+              const sdz = rc.pos.z - player.pos.z;
+              const inRange = sdx * sdx + sdz * sdz <= maxDistSq;
+              rc.rig.setCastShadow(inRange);
+              if (inRange) aiCastersUsed++;
+            }
           }
         }
         if (nightFillLight) {
@@ -7008,7 +8409,7 @@ export const RaceViewport = memo(function RaceViewport({
                   ? playerCurrentLapMs
                   : null;
 
-              qualiRawSortPool.sort((a, b) => a.sortMs - b.sortMs || (a.isPlayer ? -1 : 1));
+              qualiRawSortPool.sort(compareQualiRawSortRows);
               const poleTimeMs = qualiRawSortPool[0]?.sortMs ?? playerSortMs;
 
               while (qualiStandingsPool.length < totalQualiRows) {
@@ -7052,20 +8453,20 @@ export const RaceViewport = memo(function RaceViewport({
                 dst.finishTimeMs = row.displayLapMs ?? 0;
                 dst.bestLapMs = row.displayLapMs;
               }
-              standings =
-                phase === 'finished'
-                  ? qualiStandingsPool.map((s) => ({ ...s }))
-                  : qualiStandingsPool.slice();
+              if (phase === 'finished') {
+                standings = qualiStandingsPool.map((s) => ({ ...s }));
+              } else {
+                emitFlipStandings = !emitFlipStandings;
+                standings = syncEmitBuffer(
+                  qualiStandingsPool,
+                  emitFlipStandings ? qualiStandingsEmitA : qualiStandingsEmitB
+                );
+              }
             } else {
               for (let i = 0; i < racers.length; i++) {
                 sortedRacers[i] = racers[i];
               }
-              sortedRacers.sort((a, b) => {
-                if (a.finished && b.finished) return a.finishTimeMs - b.finishTimeMs;
-                if (a.finished) return -1;
-                if (b.finished) return 1;
-                return b.totalProgress - a.totalProgress;
-              });
+              sortedRacers.sort(compareRacersForStandings);
 
               const leader = sortedRacers[0];
               for (let idx = 0; idx < sortedRacers.length; idx++) {
@@ -7100,15 +8501,26 @@ export const RaceViewport = memo(function RaceViewport({
                 slot.finishTimeMs = r.finishTimeMs;
                 slot.bestLapMs = r.bestLapMs;
               }
-              standings =
-                phase === 'finished'
-                  ? raceStandingsPool.map((s) => ({ ...s }))
-                  : raceStandingsPool.slice();
+              if (phase === 'finished') {
+                standings = raceStandingsPool.map((s) => ({ ...s }));
+              } else {
+                emitFlipStandings = !emitFlipStandings;
+                standings = syncEmitBuffer(
+                  raceStandingsPool,
+                  emitFlipStandings ? raceStandingsEmitA : raceStandingsEmitB
+                );
+              }
             }
             cachedStandingsEmission = standings;
           }
 
-          const playerEntry = standings.find((s) => s.isPlayer) || standings[0];
+          let playerEntry: StandingsEntry | undefined = standings[0];
+          for (let si = 0; si < standings.length; si++) {
+            if (standings[si].isPlayer) {
+              playerEntry = standings[si];
+              break;
+            }
+          }
           if (playerEntry) {
             const playerSample = activeTrack.samples[player.sampleIndex];
             const kph = pitState === 'servicing' ? 0 : Math.round(Math.abs(player.speed) * 3.6);
@@ -7118,26 +8530,33 @@ export const RaceViewport = memo(function RaceViewport({
                 : settingsRef.current.carSetup.gearing === 'long'
                   ? 1.022
                   : 1.0;
-            const rawGearRpm =
-              phase === 'countdown'
-                ? { gear: 1, rpm: inputRef.current.throttle ? 10500 : 4000 }
-                : pitState === 'servicing'
-                ? { gear: 1, rpm: 6000 }
-                : getGearAndRpm(
-                    kph / playerGearRatioScale,
-                    playerGear,
-                    inputRef.current.throttle
-                  );
-            const gear = rawGearRpm.gear;
+            let gear: number;
+            let rawRpm: number;
+            if (phase === 'countdown') {
+              gear = 1;
+              rawRpm = inputRef.current.throttle ? 10500 : 4000;
+            } else if (pitState === 'servicing') {
+              gear = 1;
+              rawRpm = 6000;
+            } else {
+              const res = getGearAndRpm(
+                kph / playerGearRatioScale,
+                playerGear,
+                inputRef.current.throttle,
+                _gearRpmOut
+              );
+              gear = res.gear;
+              rawRpm = res.rpm;
+            }
             const rpm =
               phase === 'racing' && pitState === 'track'
                 ? THREE.MathUtils.clamp(
-                    rawGearRpm.rpm +
+                    rawRpm +
                       getTopGearRpmBreath(gear, inputRef.current.throttle, raceElapsedMs),
                     4800,
                     12700
                   )
-                : rawGearRpm.rpm;
+                : rawRpm;
 
             player.rig.setDashboardTelemetry(gear, kph, rpm);
 
@@ -7155,11 +8574,11 @@ export const RaceViewport = memo(function RaceViewport({
               });
 
               const roster = activeLan.getRemoteRoster();
-              const presentSlots = new Set<number>();
+              _lanPresentSlots.clear();
               const sampleNowMs = performance.now();
               for (let ri = 0; ri < roster.length; ri++) {
                 const peer = roster[ri];
-                presentSlots.add(peer.slotIndex);
+                _lanPresentSlots.add(peer.slotIndex);
                 let entry = remoteLanRigs.get(peer.slotIndex);
                 if (!entry) {
                   const factoryTeam =
@@ -7217,7 +8636,7 @@ export const RaceViewport = memo(function RaceViewport({
                 }
               }
               remoteLanRigs.forEach((entry, slotIdx) => {
-                if (!presentSlots.has(slotIdx)) {
+                if (!_lanPresentSlots.has(slotIdx)) {
                   entry.rig.root.visible = false;
                 }
               });
@@ -7235,7 +8654,11 @@ export const RaceViewport = memo(function RaceViewport({
                 dot.isPlayer = r.isPlayer;
                 dot.color = r.isPlayer ? '#ff2424' : '#4b5563';
               }
-              minimapDots = minimapDotsPool.slice();
+              emitFlipMinimap = !emitFlipMinimap;
+              minimapDots = syncEmitBuffer(
+                minimapDotsPool,
+                emitFlipMinimap ? minimapDotsEmitA : minimapDotsEmitB
+              );
               cachedMinimapDotsEmission = minimapDots;
             }
 
@@ -7319,6 +8742,7 @@ export const RaceViewport = memo(function RaceViewport({
               formationApproachingBox: phase === 'formation' && formationApproachingBox,
               formationInBox: phase === 'formation' && formationInBox,
               formationTireTemp: phase === 'formation' ? formationTireTemp : undefined,
+              aiWinner: raceAiWinner,
             });
 
             // Capture final standings & lap time once at exact finish-line crossing (zero duplicate events during coast)
@@ -7366,12 +8790,12 @@ export const RaceViewport = memo(function RaceViewport({
               isMobileViewport,
               settingsRef.current.graphics?.resolutionScale ?? 'normal'
             );
-            if (perfFrameMsEma > 26 && lastPixelRatio > 1.0) {
+            if (perfFrameMsEma > 26 && lastPixelRatio > 0.875) {
               perfSlowAccum += dprSec;
               perfFastAccum = 0;
               if (perfSlowAccum >= 1.4) {
                 perfSlowAccum = 0;
-                const nextPr = Math.max(1.0, Math.round((lastPixelRatio - 0.125) * 8) / 8);
+                const nextPr = Math.max(0.875, Math.round((lastPixelRatio - 0.125) * 8) / 8);
                 if (nextPr !== lastPixelRatio) {
                   lastPixelRatio = nextPr;
                   activeRenderer.setPixelRatio(nextPr);
@@ -7400,10 +8824,88 @@ export const RaceViewport = memo(function RaceViewport({
           }
         }
 
+        const rvMeasureThisFrame =
+          !rearViewFirstDebugLogged && rearViewDebugFrameStartMs > 0 && rearViewActiveRef.current;
+        const rvPreRenderMs =
+          rvMeasureThisFrame && typeof performance !== 'undefined' ? performance.now() : 0;
         activeRenderer.render(scene, camera);
+        if (currScreen === 'racing' && !firstGridFrameRendered) {
+          firstGridFrameRendered = true;
+          if (postStartVisualSyncPending) {
+            postStartVisualSyncPending = false;
+            if (!disposed) {
+              requestAnimationFrame(() => {
+                if (disposed) return;
+                try {
+                  applyPlayerStartingCompound(settingsRef.current.tireCompound);
+                  const pCar = racers[playerRacerIndex] || racers[0];
+                  if (pCar) {
+                    const isSoloHotlap = sessionTypeRef.current !== 'race';
+                    pCar.rig.setSteerAngle(0);
+                    pCar.rig.setSuspensionAttitude(0, 0);
+                    pCar.rig.setDashboardTelemetry(
+                      isSoloHotlap ? 6 : 1,
+                      isSoloHotlap ? Math.round(pCar.speed * 3.6) : 0,
+                      isSoloHotlap ? 10500 : 4000
+                    );
+                  }
+                } catch (err) {
+                  console.warn('[RaceStart] Deferred grid visual sync warning:', err);
+                }
+              });
+            }
+          }
+          if (deferRaceAudioUnlockUntilAfterGrid) {
+            deferRaceAudioUnlockUntilAfterGrid = false;
+            if (!disposed && !postGridAudioRafId) {
+              postGridAudioRafId = requestAnimationFrame(() => {
+                postGridAudioRafId = 0;
+                if (disposed || screenRef.current !== 'racing') return;
+                try {
+                  raceAudio.setRaceActive(!pausedRef.current);
+                  raceAudio.unlock();
+                } catch {
+                  // Ignore audio unlock errors
+                }
+              });
+            }
+          }
+          if (deferBgAiUntilFirstGridFrame) {
+            deferBgAiUntilFirstGridFrame = false;
+            if (!fullGridHydrated && !disposed) {
+              scheduleBackgroundAiCars();
+            }
+          }
+          if (deferRearWarmupUntilAfterGrid) {
+            deferRearWarmupUntilAfterGrid = false;
+            if (!rearViewWarmupDone && !disposed && !rearWarmupDelayTimerId) {
+              rearWarmupDelayTimerId = window.setTimeout(() => {
+                rearWarmupDelayTimerId = 0;
+                if (screenRef.current === 'racing' && !pausedRef.current) {
+                  runDeferredRearViewWarmup();
+                }
+              }, 1100);
+            }
+          }
+        }
+        if (rvMeasureThisFrame && typeof performance !== 'undefined') {
+          const rvPostRenderMs = performance.now();
+          rearViewFirstDebugLogged = true;
+          const timing = {
+            setupMs: Number((rvPreRenderMs - rearViewDebugFrameStartMs).toFixed(2)),
+            renderMs: Number((rvPostRenderMs - rvPreRenderMs).toFixed(2)),
+            totalMs: Number((rvPostRenderMs - rearViewDebugFrameStartMs).toFixed(2)),
+            preset: settingsRef.current.graphics?.preset ?? 'medium',
+            far: camera.far,
+            shadowAutoUpdate: activeRenderer.shadowMap.autoUpdate,
+          };
+          (window as unknown as { __fgpRearViewFirstFrame?: typeof timing }).__fgpRearViewFirstFrame = timing;
+          console.debug('[RearView firstFrame]', timing);
+        }
 
-        // Update discreet proximity-based floating AI driver labels (flag + 3-letter code)
-        if (aiLabelElsRef.current.size > 0) {
+        // Single closest floating AI driver label (GPU translate3d, every frame, light exponential smoothing)
+        const singleLabelEl = singleAiLabelElRef.current;
+        if (singleLabelEl) {
           const labelsOn =
             settingsRef.current.aiLabelsEnabled &&
             !pausedRef.current &&
@@ -7413,15 +8915,9 @@ export const RaceViewport = memo(function RaceViewport({
             lastSizeH > 0;
 
           if (!labelsOn) {
-            if (visibleAiLabelIds.length > 0) {
-              for (let k = 0; k < visibleAiLabelIds.length; k++) {
-                const prevEl = aiLabelElsRef.current.get(visibleAiLabelIds[k]);
-                if (prevEl) prevEl.style.opacity = '0';
-              }
-              visibleAiLabelIds.length = 0;
-            }
+            hideSingleAiLabel();
           } else {
-            const maxDist = 66;
+            const maxDist = isMobileViewport ? 48 : 58;
             const maxDistSq = maxDist * maxDist;
             const fullDist = 26;
             const minCamDistSq = 4.0;
@@ -7429,19 +8925,21 @@ export const RaceViewport = memo(function RaceViewport({
             const marginTop = 58;
             const marginBottom = 74;
 
-            aiLabelCandidates.length = 0;
-            const playerCar = racers.find((r) => r.isPlayer);
-            if (playerCar) {
+            let bestCar: RacerEntity | null = null;
+            let bestDistSq = maxDistSq + 1;
+            let bestSx = 0;
+            let bestSy = 0;
+
+            const playerCar = racers[playerRacerIndex] || racers[0];
+            if (playerCar && playerCar.isPlayer) {
               for (let i = 0; i < racers.length; i++) {
                 const car = racers[i];
                 if (car.isPlayer || car.aiFinishStage === 'retired') continue;
-                const el = aiLabelElsRef.current.get(car.id);
-                if (!el) continue;
 
                 const dx = car.pos.x - playerCar.pos.x;
                 const dz = car.pos.z - playerCar.pos.z;
                 const distSq = dx * dx + dz * dz;
-                if (distSq > maxDistSq) continue;
+                if (distSq > maxDistSq || distSq >= bestDistSq) continue;
 
                 const cdx = car.pos.x - camera.position.x;
                 const cdy = car.pos.y + 1.9 - camera.position.y;
@@ -7463,56 +8961,62 @@ export const RaceViewport = memo(function RaceViewport({
                   continue;
                 }
 
-                aiLabelCandidates.push({
-                  id: car.id,
-                  el,
-                  sx,
-                  sy,
-                  distSq,
-                });
+                bestCar = car;
+                bestDistSq = distSq;
+                bestSx = sx;
+                bestSy = sy;
               }
             }
 
-            // Prioritize strictly the closest AI cars (max 3 simultaneously to avoid clutter)
-            if (aiLabelCandidates.length > 1) {
-              aiLabelCandidates.sort((a, b) => a.distSq - b.distSq);
-            }
-            const showCount = Math.min(3, aiLabelCandidates.length);
-            nextVisibleAiLabelIds.length = 0;
+            if (!bestCar) {
+              hideSingleAiLabel();
+            } else {
+              const switchedCar = bestCar.id !== activeAiLabelId;
+              const wasHidden = !activeAiLabelVisible;
+              if (switchedCar) {
+                activeAiLabelId = bestCar.id;
+                closestAiLabelHandleRef.current?.setDriver({
+                  id: bestCar.id,
+                  code: bestCar.code,
+                  flagCode: bestCar.flagCode,
+                });
+              }
 
-            for (let k = 0; k < showCount; k++) {
-              const cand = aiLabelCandidates[k];
-              const dist = Math.sqrt(cand.distSq);
+              if (switchedCar || wasHidden) {
+                smoothAiLabelX = bestSx;
+                smoothAiLabelY = bestSy;
+              } else {
+                const alpha = 1 - Math.exp(-26 * dt);
+                smoothAiLabelX += (bestSx - smoothAiLabelX) * alpha;
+                smoothAiLabelY += (bestSy - smoothAiLabelY) * alpha;
+              }
+
+              const dist = Math.sqrt(bestDistSq);
               const tFade =
                 dist <= fullDist
                   ? 1
                   : Math.max(0, 1 - (dist - fullDist) / (maxDist - fullDist));
               const smoothOpacity = Math.round(tFade * tFade * (3 - 2 * tFade) * 100) / 100;
-              const scale = Math.max(0.84, Math.min(1.0, 1.06 - dist * 0.0032));
-              cand.el.style.transform = `translate3d(${cand.sx.toFixed(1)}px, ${cand.sy.toFixed(1)}px, 0) translate(-50%, -100%) scale(${scale.toFixed(3)})`;
-              cand.el.style.opacity = String(smoothOpacity);
-              nextVisibleAiLabelIds.push(cand.id);
-            }
+              const scale =
+                Math.round(Math.max(0.84, Math.min(1.0, 1.06 - dist * 0.0032)) * 1000) / 1000;
 
-            // Hide any previously shown labels that are no longer in top 3
-            for (let k = 0; k < visibleAiLabelIds.length; k++) {
-              const prevId = visibleAiLabelIds[k];
-              let stillShown = false;
-              for (let j = 0; j < nextVisibleAiLabelIds.length; j++) {
-                if (nextVisibleAiLabelIds[j] === prevId) {
-                  stillShown = true;
-                  break;
-                }
+              if (
+                switchedCar ||
+                wasHidden ||
+                Math.abs(smoothAiLabelX - lastAiLabelWrittenX) >= 0.1 ||
+                Math.abs(smoothAiLabelY - lastAiLabelWrittenY) >= 0.1 ||
+                Math.abs(scale - lastAiLabelScale) >= 0.003
+              ) {
+                singleLabelEl.style.transform = `translate3d(${smoothAiLabelX.toFixed(1)}px, ${smoothAiLabelY.toFixed(1)}px, 0) translate(-50%, -100%) scale(${scale.toFixed(3)})`;
+                lastAiLabelWrittenX = smoothAiLabelX;
+                lastAiLabelWrittenY = smoothAiLabelY;
+                lastAiLabelScale = scale;
               }
-              if (!stillShown) {
-                const prevEl = aiLabelElsRef.current.get(prevId);
-                if (prevEl) prevEl.style.opacity = '0';
+              if (smoothOpacity !== lastAiLabelOpacity) {
+                singleLabelEl.style.opacity = String(smoothOpacity);
+                lastAiLabelOpacity = smoothOpacity;
               }
-            }
-
-            visibleAiLabelIds.length = 0;
-            for (let k = 0; k < nextVisibleAiLabelIds.length; k++) {
-              visibleAiLabelIds.push(nextVisibleAiLabelIds[k]);
+              activeAiLabelVisible = smoothOpacity > 0;
             }
           }
         }
@@ -7520,24 +9024,25 @@ export const RaceViewport = memo(function RaceViewport({
         }
       } catch (err) {
         console.error('Race render tick error:', err);
+        if (!firstPresentationRendered && !disposed) {
+          onSceneErrorRef.current(`Track presentation failed (${loadStage})`);
+          return;
+        }
       }
 
       if (isSoftwareGl) {
         afterDraw(activeRenderer, tick, (id) => {
-          frameId = id;
+          frameTimerId = id;
         });
       } else {
         frameId = requestAnimationFrame(tick);
       }
     };
 
-    tick();
-
-    return () => {
+    activeCleanup = () => {
       disposed = true;
       sceneReadyRef.current = false;
-      cancelAnimationFrame(frameId);
-      clearTimeout(frameId);
+      clearPendingTimers();
       window.removeEventListener('resize', handleResize);
       container.removeEventListener('pointerdown', onPhotoPointerDown);
       window.removeEventListener('pointermove', onPhotoPointerMove);
@@ -7550,6 +9055,7 @@ export const RaceViewport = memo(function RaceViewport({
       }
       resizeObserver?.disconnect();
       activeRenderer.domElement.removeEventListener('webglcontextlost', onContextLost);
+      activeRenderer.domElement.removeEventListener('webglcontextrestored', onContextRestored);
       raceAudio.setRaceActive(false);
       setF1RainLightLit(false);
       raceFinished = false;
@@ -7558,51 +9064,114 @@ export const RaceViewport = memo(function RaceViewport({
       capturedFinishStandings = null;
       capturedRecordedLapMs = 0;
       racerRigsRef.current = [];
+      const disposeRigsSet = new Set<CarRig>();
       for (let i = 0; i < racers.length; i++) {
         const r = racers[i];
         r.aiFinishStage = 'retired';
         r.aiFinishTimer = 0;
         r.aiErrorTimer = 0;
         r.aiPitTimerSec = 0;
-        if (r.rig.root.parent === scene) {
-          scene.remove(r.rig.root);
-        }
-        r.rig.dispose();
+        disposeRigsSet.add(r.rig);
       }
+      for (let i = 0; i < builtGridRacers.length; i++) {
+        const gr = builtGridRacers[i];
+        if (gr) disposeRigsSet.add(gr.rig);
+      }
+      const rigsToDispose = Array.from(disposeRigsSet);
       racers.length = 0;
       sortedRacers.length = 0;
+      const remoteRigsToDispose: CarRig[] = [];
       remoteLanRigs.forEach((entry) => {
-        if (entry.rig.root.parent === scene) {
-          scene.remove(entry.rig.root);
-        }
-        entry.rig.dispose();
+        remoteRigsToDispose.push(entry.rig);
       });
       remoteLanRigs.clear();
       if (skipFormationRef) {
         skipFormationRef.current = null;
       }
-      scene.remove(formationBoxGroup);
-      fBoxPadGeo.dispose();
-      fBoxPadMat.dispose();
-      fBoxLineMat.dispose();
-      fBoxSideGeo.dispose();
-      fBoxFrontGeo.dispose();
-      fBoxChevronGeo.dispose();
-      activeTrack.dispose();
-      nightFillLight?.dispose();
-      skyGeo.dispose();
-      skyMat.dispose();
-      rainGeo.dispose();
-      rainMat.dispose();
-      sprayGeo.dispose();
-      sprayMat.dispose();
-      sprayTex.dispose();
-      shadowTex?.dispose();
-      envTex?.dispose();
-      activeRenderer.dispose();
+      if (manualPitControlRefRef.current) {
+        manualPitControlRefRef.current.current = null;
+      }
+      if (startFromPresentationRefRef.current) {
+        startFromPresentationRefRef.current.current = null;
+      }
+      if (syncPreRaceCompoundRefRef.current) {
+        syncPreRaceCompoundRefRef.current.current = null;
+      }
+      prevRearViewRef.current = false;
+      activeRenderer.shadowMap.autoUpdate = lastAppliedRaceShadows;
+      camera.far = baseCameraFar;
       if (activeRenderer.domElement.parentElement === container) {
         container.removeChild(activeRenderer.domElement);
       }
+
+      // Defer heavy GPU/mesh disposal until after the browser paints the destination screen
+      const disposeTrack = activeTrack;
+      const disposeNightLight = nightFillLight;
+      const disposeEnvTex = envTex;
+      const disposeShadowTex = shadowTex;
+      const disposeRenderer = activeRenderer;
+      const runDeferredDispose = () => {
+        for (let i = 0; i < rigsToDispose.length; i++) {
+          const rig = rigsToDispose[i];
+          if (rig.root.parent === scene) {
+            scene.remove(rig.root);
+          }
+          rig.dispose();
+        }
+        for (let i = 0; i < remoteRigsToDispose.length; i++) {
+          const rig = remoteRigsToDispose[i];
+          if (rig.root.parent === scene) {
+            scene.remove(rig.root);
+          }
+          rig.dispose();
+        }
+        scene.remove(formationBoxGroup);
+        fBoxPadGeo.dispose();
+        fBoxPadMat.dispose();
+        fBoxLineMat.dispose();
+        fBoxSideGeo.dispose();
+        fBoxFrontGeo.dispose();
+        fBoxChevronGeo.dispose();
+        releaseCachedCircuitTrack(disposeTrack);
+        disposeNightLight?.dispose();
+        skyGeo.dispose();
+        skyMat.dispose();
+        rainGeo.dispose();
+        rainMat.dispose();
+        sprayGeo.dispose();
+        sprayMat.dispose();
+        sprayTex.dispose();
+        disposeShadowTex?.dispose();
+        disposeEnvTex?.dispose();
+        disposeRenderer.dispose();
+      };
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          window.setTimeout(runDeferredDispose, 0);
+        });
+      } else {
+        window.setTimeout(runDeferredDispose, 0);
+      }
+    };
+
+    // Start render loop only after activeCleanup is fully registered so any first-frame failure cleans up cleanly
+    tick();
+    };
+
+    void initScene().catch((err) => {
+      if (!disposed) {
+        console.error(`Failed to initialize Race scene at stage "${loadStage}":`, err);
+        clearPendingTimers();
+        onSceneErrorRef.current(`Scene initialization failed (${loadStage})`);
+      }
+    });
+
+    return () => {
+      disposed = true;
+      sceneReadyRef.current = false;
+      clearPendingTimers();
+      activeCleanup?.();
+      activeCleanup = null;
     };
   }, []);
 
@@ -7616,25 +9185,7 @@ export const RaceViewport = memo(function RaceViewport({
         aria-hidden="true"
         className="pointer-events-none absolute inset-0 overflow-hidden z-[5]"
       >
-        {aiLabelDrivers.map((drv) => (
-          <div
-            key={drv.id}
-            ref={(node) => {
-              if (node) {
-                aiLabelElsRef.current.set(drv.id, node);
-              } else {
-                aiLabelElsRef.current.delete(drv.id);
-              }
-            }}
-            style={{ opacity: 0, willChange: 'transform, opacity' }}
-            className="absolute top-0 left-0 inline-flex items-center gap-1 px-1.5 py-[2px] rounded-[4px] bg-[#0a101b]/72 border border-white/22 shadow-sm backdrop-blur-[2px] select-none"
-          >
-            <CountryFlag code={drv.flagCode} size="xs" />
-            <span className="font-display text-[10px] font-extrabold tracking-wider text-white/95 leading-none">
-              {drv.code}
-            </span>
-          </div>
-        ))}
+        <ClosestAiLabelBadge ref={singleAiLabelElRef} handleRef={closestAiLabelHandleRef} />
       </div>
     </div>
   );

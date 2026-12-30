@@ -73,7 +73,7 @@ const LOOP_DURATION_S = STEP_DURATION_S * STEPS_PER_BAR * TOTAL_BARS; // ~16.55s
 const TAIL_DURATION_S = 1.65;
 
 // Louder, fuller full-scale gain at 100% user volume without clipping
-const BASE_MAX_GAIN = 0.92;
+const BASE_MAX_GAIN = 1.0;
 
 export class MenuMusicEngine {
   private ctx: AudioContext | null = null;
@@ -88,7 +88,7 @@ export class MenuMusicEngine {
 
   private enabled = true;
   private active = false;
-  private volume = 0.75; // 0..1 user-controlled music volume
+  private volume = 1.0; // 0..1 user-controlled music volume
   private isPlaying = false;
   private listenersAttached = false;
 
@@ -105,15 +105,15 @@ export class MenuMusicEngine {
     const ctx = new AudioCtx();
 
     const musicBus = ctx.createGain();
-    musicBus.gain.value = 1;
+    musicBus.gain.value = 1.35;
 
-    // Gentle transparent limiter prevents harsh peaks even at maximum volume
+    // Transparent safety limiter prevents harsh clipping even at 100% volume
     const compressor = ctx.createDynamicsCompressor();
-    compressor.threshold.value = -3;
-    compressor.knee.value = 10;
-    compressor.ratio.value = 2.4;
-    compressor.attack.value = 0.012;
-    compressor.release.value = 0.2;
+    compressor.threshold.value = -1.5;
+    compressor.knee.value = 6;
+    compressor.ratio.value = 12;
+    compressor.attack.value = 0.003;
+    compressor.release.value = 0.12;
 
     const masterGain = ctx.createGain();
     masterGain.gain.value = 0;
@@ -163,7 +163,7 @@ export class MenuMusicEngine {
   }
 
   public setVolume(volume: number): void {
-    const clamped = Number.isFinite(volume) ? Math.max(0, Math.min(1, volume)) : 0.75;
+    const clamped = Number.isFinite(volume) ? Math.max(0, Math.min(1, volume)) : 1.0;
     if (Math.abs(this.volume - clamped) < 0.001) return;
     this.volume = clamped;
 
@@ -381,11 +381,14 @@ export class MenuMusicEngine {
       }
     }
 
-    const normScale = Math.min(2.6, 0.90 / maxPeak);
+    // Soft musical saturation lifts average loudness cleanly while clamping peaks strictly below 0 dBFS
+    const drive = 2.25;
+    const normTanh = Math.tanh(drive);
+    const targetPeak = 0.96;
     for (let ch = 0; ch < 2; ch++) {
       const dst = loopBuf.getChannelData(ch);
       for (let i = 0; i < loopFrames; i++) {
-        dst[i] *= normScale;
+        dst[i] = (Math.tanh((dst[i] / maxPeak) * drive) / normTanh) * targetPeak;
       }
     }
 

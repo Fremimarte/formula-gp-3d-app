@@ -1,5 +1,6 @@
 import {
   ActiveRaceMode,
+  CareerCustomDriver,
   PlayerProfile,
   PlayerStats,
   PlayerStatsByMode,
@@ -11,7 +12,33 @@ import { normalizeCountryCode } from './countries';
 import { F1_POINTS_TABLE } from './season';
 
 const PLAYER_PROFILE_STORAGE_KEY = 'formula_reborn_player_profile_v1';
+const LEGACY_CAREER_STORAGE_KEY = 'formula_reborn_career_v2';
 const AVATAR_SIZE_PX = 512;
+
+export const DEFAULT_HELMET_COLOR = '#FF6B00';
+export const DEFAULT_DRIVER_NUMBER = 27;
+
+export const HELMET_COLOR_PRESETS = [
+  '#FF6B00',
+  '#DC1E28',
+  '#FACC15',
+  '#10B981',
+  '#38BDF8',
+  '#2563EB',
+  '#8B5CF6',
+  '#F8FAFC',
+];
+
+export interface PlayerProfileUpdatePartial {
+  name?: string;
+  firstName?: string;
+  lastName?: string;
+  code?: string;
+  number?: number;
+  flagCode?: string;
+  helmetColor?: string;
+  avatarDataUrl?: string | null;
+}
 
 export const DEFAULT_PLAYER_STATS: PlayerStats = {
   racesPlayed: 0,
@@ -49,6 +76,100 @@ function getDefaultFlagCode(): string {
     if (lang === 'fr') return 'FR';
   }
   return 'GB';
+}
+
+function sanitizeDriverCode(raw: unknown): string {
+  return typeof raw === 'string'
+    ? raw.replace(/[^a-zA-Z]/g, '').toUpperCase().slice(0, 3)
+    : '';
+}
+
+function sanitizeDriverNum(raw: unknown, fallback = DEFAULT_DRIVER_NUMBER): number {
+  const num = typeof raw === 'number' && Number.isFinite(raw) ? Math.round(raw) : fallback;
+  return Math.max(1, Math.min(99, num));
+}
+
+function sanitizeHelmetHex(raw: unknown, fallback = DEFAULT_HELMET_COLOR): string {
+  return typeof raw === 'string' && /^#[0-9a-fA-F]{6}$/.test(raw.trim())
+    ? raw.trim().toUpperCase()
+    : fallback;
+}
+
+function splitLegacyName(fullName: string): { firstName: string; lastName: string } {
+  const clean = fullName.trim().replace(/\s+/g, ' ');
+  if (!clean) return { firstName: '', lastName: '' };
+  const spaceIdx = clean.indexOf(' ');
+  if (spaceIdx === -1) return { firstName: clean.slice(0, 16), lastName: '' };
+  return {
+    firstName: clean.slice(0, spaceIdx).slice(0, 16),
+    lastName: clean.slice(spaceIdx + 1).slice(0, 16),
+  };
+}
+
+function readLegacyCareerCustomDriver(): Partial<CareerCustomDriver> | null {
+  try {
+    const raw = localStorage.getItem(LEGACY_CAREER_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as { customDriver?: Partial<CareerCustomDriver> };
+    return parsed?.customDriver && typeof parsed.customDriver === 'object'
+      ? parsed.customDriver
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+export function getPlayerFullName(
+  profile: Pick<PlayerProfile, 'name' | 'firstName' | 'lastName'>
+): string {
+  const combined = `${profile.firstName.trim()} ${profile.lastName.trim()}`.trim();
+  return combined || profile.name.trim();
+}
+
+export function toCareerCustomDriver(profile: PlayerProfile): CareerCustomDriver {
+  return {
+    firstName: profile.firstName,
+    lastName: profile.lastName,
+    code: profile.code,
+    number: sanitizeDriverNum(profile.number, DEFAULT_DRIVER_NUMBER),
+    flagCode: normalizeCountryCode(profile.flagCode),
+    helmetColor: sanitizeHelmetHex(profile.helmetColor, DEFAULT_HELMET_COLOR),
+  };
+}
+
+export function applyProfileUpdate(
+  prev: PlayerProfile,
+  partial: PlayerProfileUpdatePartial
+): PlayerProfile {
+  const hasFirst = typeof partial.firstName === 'string';
+  const hasLast = typeof partial.lastName === 'string';
+  const nextFirst = hasFirst ? partial.firstName!.slice(0, 16) : prev.firstName;
+  const nextLast = hasLast ? partial.lastName!.slice(0, 16) : prev.lastName;
+  const nextName =
+    hasFirst || hasLast
+      ? `${nextFirst.trim()} ${nextLast.trim()}`.trim().slice(0, 33)
+      : typeof partial.name === 'string'
+        ? partial.name.slice(0, 33)
+        : prev.name;
+
+  return {
+    ...prev,
+    name: nextName,
+    firstName: nextFirst,
+    lastName: nextLast,
+    code: typeof partial.code === 'string' ? sanitizeDriverCode(partial.code) : prev.code,
+    number: typeof partial.number === 'number' ? sanitizeDriverNum(partial.number, prev.number) : prev.number,
+    flagCode:
+      typeof partial.flagCode === 'string'
+        ? normalizeCountryCode(partial.flagCode)
+        : prev.flagCode,
+    helmetColor:
+      typeof partial.helmetColor === 'string'
+        ? sanitizeHelmetHex(partial.helmetColor, prev.helmetColor)
+        : prev.helmetColor,
+    avatarDataUrl:
+      partial.avatarDataUrl !== undefined ? partial.avatarDataUrl : prev.avatarDataUrl,
+  };
 }
 
 function sanitizeStatCount(value: unknown): number {
@@ -109,7 +230,12 @@ export function createDefaultPlayerProfile(): PlayerProfile {
   const statsByMode = createDefaultStatsByMode();
   return {
     name: '',
+    firstName: '',
+    lastName: '',
+    code: '',
+    number: DEFAULT_DRIVER_NUMBER,
     flagCode: normalizeCountryCode(getDefaultFlagCode()),
+    helmetColor: DEFAULT_HELMET_COLOR,
     avatarDataUrl: null,
     stats: { ...DEFAULT_PLAYER_STATS },
     statsByMode,
@@ -118,9 +244,32 @@ export function createDefaultPlayerProfile(): PlayerProfile {
 
 export function loadPlayerProfile(): PlayerProfile {
   const fallback = createDefaultPlayerProfile();
+  const legacyCareer = readLegacyCareerCustomDriver();
   try {
     const raw = localStorage.getItem(PLAYER_PROFILE_STORAGE_KEY);
-    if (!raw) return fallback;
+    if (!raw) {
+      if (legacyCareer) {
+        const firstName =
+          typeof legacyCareer.firstName === 'string' ? legacyCareer.firstName.slice(0, 16) : '';
+        const lastName =
+          typeof legacyCareer.lastName === 'string' ? legacyCareer.lastName.slice(0, 16) : '';
+        return {
+          ...fallback,
+          firstName,
+          lastName,
+          name: `${firstName.trim()} ${lastName.trim()}`.trim(),
+          code: sanitizeDriverCode(legacyCareer.code),
+          number: sanitizeDriverNum(legacyCareer.number, fallback.number),
+          flagCode:
+            typeof legacyCareer.flagCode === 'string'
+              ? normalizeCountryCode(legacyCareer.flagCode, fallback.flagCode)
+              : fallback.flagCode,
+          helmetColor: sanitizeHelmetHex(legacyCareer.helmetColor, fallback.helmetColor),
+        };
+      }
+      return fallback;
+    }
+
     const parsed = JSON.parse(raw) as Partial<PlayerProfile>;
     const validAvatar =
       typeof parsed.avatarDataUrl === 'string' && parsed.avatarDataUrl.startsWith('data:image/')
@@ -140,12 +289,59 @@ export function loadPlayerProfile(): PlayerProfile {
         }
       : createDefaultStatsByMode();
 
+    const hasUnifiedFirst = typeof parsed.firstName === 'string';
+    const hasUnifiedLast = typeof parsed.lastName === 'string';
+    const legacyNameStr = typeof parsed.name === 'string' ? parsed.name.slice(0, 33) : '';
+    const split = splitLegacyName(legacyNameStr);
+
+    let firstName = hasUnifiedFirst ? parsed.firstName!.slice(0, 16) : split.firstName;
+    let lastName = hasUnifiedLast ? parsed.lastName!.slice(0, 16) : split.lastName;
+    let code = typeof parsed.code === 'string' ? sanitizeDriverCode(parsed.code) : '';
+    let number =
+      typeof parsed.number === 'number'
+        ? sanitizeDriverNum(parsed.number, fallback.number)
+        : fallback.number;
+    let helmetColor =
+      typeof parsed.helmetColor === 'string'
+        ? sanitizeHelmetHex(parsed.helmetColor, fallback.helmetColor)
+        : fallback.helmetColor;
+    let flagCode =
+      typeof parsed.flagCode === 'string'
+        ? normalizeCountryCode(parsed.flagCode, fallback.flagCode)
+        : fallback.flagCode;
+
+    // One-time seamless migration for saves created before profile & career unification
+    if (!hasUnifiedFirst && !hasUnifiedLast && legacyCareer) {
+      if (!firstName && typeof legacyCareer.firstName === 'string') {
+        firstName = legacyCareer.firstName.slice(0, 16);
+      }
+      if (!lastName && typeof legacyCareer.lastName === 'string') {
+        lastName = legacyCareer.lastName.slice(0, 16);
+      }
+      if (!code && typeof legacyCareer.code === 'string') {
+        code = sanitizeDriverCode(legacyCareer.code);
+      }
+      if (typeof parsed.number !== 'number' && typeof legacyCareer.number === 'number') {
+        number = sanitizeDriverNum(legacyCareer.number, fallback.number);
+      }
+      if (typeof parsed.helmetColor !== 'string' && typeof legacyCareer.helmetColor === 'string') {
+        helmetColor = sanitizeHelmetHex(legacyCareer.helmetColor, fallback.helmetColor);
+      }
+      if (!parsed.flagCode && typeof legacyCareer.flagCode === 'string') {
+        flagCode = normalizeCountryCode(legacyCareer.flagCode, fallback.flagCode);
+      }
+    }
+
+    const fullName = `${firstName.trim()} ${lastName.trim()}`.trim() || legacyNameStr;
+
     return {
-      name: typeof parsed.name === 'string' ? parsed.name.slice(0, 24) : '',
-      flagCode:
-        typeof parsed.flagCode === 'string'
-          ? normalizeCountryCode(parsed.flagCode)
-          : fallback.flagCode,
+      name: fullName,
+      firstName,
+      lastName,
+      code,
+      number,
+      flagCode,
+      helmetColor,
       avatarDataUrl: validAvatar,
       statsByMode,
       stats: computeTotalProfileStats(statsByMode),

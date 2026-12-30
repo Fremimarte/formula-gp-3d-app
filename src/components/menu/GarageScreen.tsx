@@ -59,6 +59,8 @@ interface GarageScreenProps {
   onUpdateTeamColor: (teamIndex: number, field: CarColorZone, color: string) => void;
   selectedLiveryLayerId: string | null;
   haloEnabled: boolean;
+  panelCollapsed?: boolean;
+  onTogglePanelCollapsed?: () => void;
   cameraPanMode: boolean;
   onToggleCameraPanMode: () => void;
   snapCenterEnabled: boolean;
@@ -266,6 +268,8 @@ export function GarageScreen({
   onUpdateTeamColor,
   selectedLiveryLayerId,
   haloEnabled,
+  panelCollapsed = false,
+  onTogglePanelCollapsed,
   cameraPanMode,
   onToggleCameraPanMode,
   snapCenterEnabled,
@@ -347,15 +351,19 @@ export function GarageScreen({
         </div>
       </header>
 
-      {/* Left Docked Editor Panel leaving 3D F1 car clearly visible on center-right */}
+      {/* Left Docked Editor Panel (compact ~34% landscape width + collapsible) leaving 3D F1 car wide open */}
       <div className="flex-1 min-h-0 flex items-stretch justify-between">
-        <aside
-          className={`pointer-events-auto max-w-full bg-[#121b2b]/95 border-r border-white/15 flex flex-col overflow-hidden shadow-2xl transition-[width] duration-150 ${
-            tab === 'grid' ? 'w-[94%] max-w-[740px]' : 'w-[325px] sm:w-[405px]'
-          }`}
-        >
-          {/* 4 Clean Integrated Tabs inside Dedicated Garage */}
-          <div className="grid grid-cols-4 gap-1 bg-[#0e1522] p-1 border-b border-white/10 shrink-0">
+        <div className="flex items-start min-h-0 h-full max-w-full">
+          {!panelCollapsed && (
+            <aside
+              className={`pointer-events-auto h-full max-w-full bg-[#121b2b]/95 border-r border-white/15 flex flex-col overflow-hidden shadow-2xl transition-[width] duration-150 ${
+                tab === 'grid'
+                  ? 'w-[min(92vw,680px)]'
+                  : 'w-[clamp(245px,34vw,345px)]'
+              }`}
+            >
+              {/* 4 Clean Integrated Tabs inside Dedicated Garage */}
+              <div className="grid grid-cols-4 gap-1 bg-[#0e1522] p-1 border-b border-white/10 shrink-0">
             <button
               type="button"
               onClick={() => setTab('team')}
@@ -948,11 +956,36 @@ export function GarageScreen({
               </>
             )}
           </div>
-        </aside>
+            </aside>
+          )}
+
+          {onTogglePanelCollapsed && (
+            <button
+              type="button"
+              onClick={onTogglePanelCollapsed}
+              aria-label={panelCollapsed ? 'Mostrar panel' : 'Ocultar panel'}
+              title={panelCollapsed ? 'Mostrar panel' : 'Ocultar panel'}
+              className={`pointer-events-auto mt-2 ml-1.5 inline-flex items-center justify-center rounded-r-lg rounded-l-sm bg-[#121b2b]/92 hover:bg-[#1e2c44] border border-white/18 text-white/85 hover:text-white shadow-lg transition-colors shrink-0 ${
+                panelCollapsed ? 'px-2 py-2 gap-1' : 'w-6 h-10'
+              }`}
+            >
+              {panelCollapsed ? (
+                <>
+                  <ChevronRight className="w-4 h-4" />
+                  <span className="text-[10px] font-display font-bold tracking-wider uppercase pr-0.5">
+                    Panel
+                  </span>
+                </>
+              ) : (
+                <ChevronLeft className="w-4 h-4" />
+              )}
+            </button>
+          )}
+        </div>
 
         {tab === 'livery' && (
-          <div className="flex-1 flex items-end justify-end p-2.5 sm:p-4 pointer-events-none">
-            <div className="pointer-events-auto flex items-center gap-1 flex-wrap justify-end px-2 py-1.5 rounded-lg bg-[#121b2b]/95 border border-white/15 shadow-xl">
+          <div className="flex-1 flex items-end justify-end p-2 sm:p-3 pointer-events-none">
+            <div className="pointer-events-auto flex items-center gap-1 flex-wrap justify-end px-1.5 py-1 rounded-lg bg-[#121b2b]/92 border border-white/15 shadow-xl">
               {(
                 [
                   { view: 'front', label: 'Frente' },
@@ -967,7 +1000,7 @@ export function GarageScreen({
                   key={preset.view}
                   type="button"
                   onClick={() => onRequestCameraView(preset.view)}
-                  className="px-2 py-1 rounded bg-[#182234] hover:bg-red-600 border border-white/15 text-[10px] font-display font-bold tracking-wide text-white transition-colors"
+                  className="px-1.5 sm:px-2 py-1 rounded bg-[#182234] hover:bg-red-600 border border-white/15 text-[10px] font-display font-bold tracking-wide text-white transition-colors"
                 >
                   {preset.label}
                 </button>
@@ -977,7 +1010,7 @@ export function GarageScreen({
                 aria-pressed={cameraPanMode}
                 title="Activa para mover el encuadre arrastrando (o usa 2 dedos)"
                 onClick={onToggleCameraPanMode}
-                className={`inline-flex items-center gap-1 px-2 py-1 rounded border text-[10px] font-display font-bold tracking-wide transition-colors ${
+                className={`inline-flex items-center gap-1 px-1.5 sm:px-2 py-1 rounded border text-[10px] font-display font-bold tracking-wide transition-colors ${
                   cameraPanMode
                     ? 'bg-sky-600 border-sky-300 text-white'
                     : 'bg-[#182234] hover:bg-white/15 border-white/15 text-white/85'
@@ -989,7 +1022,7 @@ export function GarageScreen({
               <button
                 type="button"
                 onClick={() => onRequestCameraView('reset')}
-                className="px-2 py-1 rounded bg-[#182234] hover:bg-red-600 border border-white/15 text-[10px] font-display font-bold tracking-wide text-white transition-colors"
+                className="px-1.5 sm:px-2 py-1 rounded bg-[#182234] hover:bg-red-600 border border-white/15 text-[10px] font-display font-bold tracking-wide text-white transition-colors"
               >
                 Reset
               </button>

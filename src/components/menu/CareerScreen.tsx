@@ -47,6 +47,7 @@ import {
   CareerMentorTopic,
   CareerSponsorId,
   CareerState,
+  CircuitId,
   ContractOffer,
   DrivingMode,
   LanguageCode,
@@ -54,6 +55,7 @@ import {
   TeamConfig,
   WeatherMode,
 } from '../../types/game';
+import { HELMET_COLOR_PRESETS } from '../../data/profile';
 import { getAvailableRdCount } from '../../data/rdUpgrades';
 import { CountryFlag } from '../CountryFlag';
 import { CountryFlagPicker } from '../CountryFlagPicker';
@@ -61,18 +63,8 @@ import { HelmetIcon } from '../HelmetIcon';
 import { formatLapTime } from '../RaceHud';
 import { CareerPortrait } from './CareerPortrait';
 import { CircuitOutlineSvg } from './CircuitOutlineSvg';
+import { CircuitPreviewWindow } from './CircuitPreviewWindow';
 import { RdDevelopmentPanel } from './RdDevelopmentPanel';
-
-const CAREER_HELMET_PRESETS = [
-  '#FF6B00',
-  '#DC1E28',
-  '#FACC15',
-  '#10B981',
-  '#38BDF8',
-  '#2563EB',
-  '#8B5CF6',
-  '#F8FAFC',
-];
 
 const LAP_OPTIONS: LapCount[] = [1, 3, 5, 10, 15, 20, 25];
 const MENTOR_TOPICS: CareerMentorTopic[] = ['braking', 'tires', 'corners', 'pace'];
@@ -84,6 +76,7 @@ interface CareerScreenProps {
   language: LanguageCode;
   t: TranslationDict;
   onBack: () => void;
+  isLaunching?: boolean;
   onRunBarcelonaTrial: () => void;
   onSignOffer: (offer: ContractOffer) => void;
   onToggleSponsor: (sponsorId: CareerSponsorId) => void;
@@ -93,6 +86,8 @@ interface CareerScreenProps {
   onRunNextRace: () => void;
   onInstallRdPackage: (packageId: string) => void;
   onDismissRdPackage: (packageId: string) => void;
+  onPrefetchTrack?: (circuitId: CircuitId) => void;
+  avatarDataUrl?: string | null;
 }
 
 export function CareerScreen({
@@ -102,6 +97,7 @@ export function CareerScreen({
   language,
   t,
   onBack,
+  isLaunching = false,
   onRunBarcelonaTrial,
   onSignOffer,
   onToggleSponsor,
@@ -111,6 +107,8 @@ export function CareerScreen({
   onRunNextRace,
   onInstallRdPackage,
   onDismissRdPackage,
+  onPrefetchTrack,
+  avatarDataUrl,
 }: CareerScreenProps) {
   const activeTrialTargetLapMs = getTrialTargetLapMs(drivingMode);
   const [rightTab, setRightTab] = useState<'hub' | 'rd' | 'calendar' | 'drivers' | 'teams'>('hub');
@@ -137,7 +135,22 @@ export function CareerScreen({
   const nextCircuitId =
     OFFICIAL_CIRCUIT_ORDER[Math.min(career.currentRound, totalRounds - 1)] || 'melbourne';
   const nextCircuitInfo = t.circuits[nextCircuitId];
+  const [previewCircuitId, setPreviewCircuitId] = useState<CircuitId>(nextCircuitId);
+
+  useEffect(() => {
+    setPreviewCircuitId(nextCircuitId);
+  }, [nextCircuitId]);
+
+  const previewCircuitInfo = t.circuits[previewCircuitId] || nextCircuitInfo;
   const barcelonaInfo = t.circuits[BARCELONA_TRIAL_CIRCUIT_ID];
+
+  useEffect(() => {
+    if (career.phase === 'trial') {
+      onPrefetchTrack?.(BARCELONA_TRIAL_CIRCUIT_ID);
+    } else if (!isCompleted && !isOfferPhase && nextCircuitId) {
+      onPrefetchTrack?.(nextCircuitId);
+    }
+  }, [career.phase, isCompleted, isOfferPhase, nextCircuitId, onPrefetchTrack]);
 
   const recommendedTopic = useMemo(
     () => getRecommendedMentorTopic(nextCircuitId, career.weatherMode, career.lastRaceReview),
@@ -269,8 +282,9 @@ export function CareerScreen({
           {career.phase === 'active' && (
             <button
               type="button"
+              disabled={isLaunching}
               onClick={onRunNextRace}
-              className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-gradient-to-r from-[#ff4500] to-[#ff6a00] hover:brightness-110 font-display text-xs sm:text-sm font-bold italic tracking-wider text-white shadow-lg transition-all"
+              className="flex items-center gap-1.5 px-4 py-1.5 rounded-lg bg-gradient-to-r from-[#ff4500] to-[#ff6a00] hover:brightness-110 disabled:opacity-60 disabled:cursor-wait font-display text-xs sm:text-sm font-bold italic tracking-wider text-white shadow-lg transition-all"
             >
               <Play className="w-3.5 h-3.5 fill-current" />
               <span>
@@ -535,7 +549,7 @@ export function CareerScreen({
                     {t.helmetColorLabel}
                   </span>
                   <div className="flex items-center gap-2 flex-wrap">
-                    {CAREER_HELMET_PRESETS.map((hex) => {
+                    {HELMET_COLOR_PRESETS.map((hex) => {
                       const activeColor = (
                         career.customDriver.helmetColor || '#FF6B00'
                       ).toUpperCase();
@@ -589,8 +603,9 @@ export function CareerScreen({
 
                 <button
                   type="button"
+                  disabled={isLaunching}
                   onClick={handleStartTrialClick}
-                  className="w-full py-2.5 rounded-lg bg-gradient-to-r from-[#ff4500] to-[#ff6a00] hover:brightness-110 font-display text-sm sm:text-base font-bold italic tracking-wider text-white shadow-lg flex items-center justify-center gap-2 transition-all"
+                  className="w-full py-2.5 rounded-lg bg-gradient-to-r from-[#ff4500] to-[#ff6a00] hover:brightness-110 disabled:opacity-60 disabled:cursor-wait font-display text-sm sm:text-base font-bold italic tracking-wider text-white shadow-lg flex items-center justify-center gap-2 transition-all"
                 >
                   <Play className="w-4 h-4 fill-current" />
                   <span>{career.trialBestLapMs ? t.trialRetryBtn : t.trialStartBtn}</span>
@@ -718,12 +733,22 @@ export function CareerScreen({
                 <div className="flex items-start justify-between gap-2">
                   <div className="flex items-center gap-2.5 min-w-0">
                     <div
-                      className="w-9 h-9 rounded-lg border border-white/15 flex items-center justify-center shrink-0"
+                      className="w-9 h-9 rounded-lg border border-white/15 flex items-center justify-center shrink-0 overflow-hidden"
                       style={{
-                        backgroundColor: career.customDriver.helmetColor || '#FF6B00',
+                        backgroundColor: avatarDataUrl
+                          ? '#0c1320'
+                          : career.customDriver.helmetColor || '#FF6B00',
                       }}
                     >
-                      <HelmetIcon className="w-5 h-5 text-white drop-shadow" />
+                      {avatarDataUrl ? (
+                        <img
+                          src={avatarDataUrl}
+                          alt={careerDriver.name}
+                          className="w-full h-full object-cover"
+                        />
+                      ) : (
+                        <HelmetIcon className="w-5 h-5 text-white drop-shadow" />
+                      )}
                     </div>
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5 font-display text-xs sm:text-sm font-bold text-white">
@@ -791,7 +816,7 @@ export function CareerScreen({
                       {t.proHelmetUnlockedNote}
                     </span>
                     <div className="flex items-center gap-1.5 shrink-0">
-                      {[...PRO_HELMET_PRESETS, ...CAREER_HELMET_PRESETS.slice(0, 3)].map((hex) => {
+                      {[...PRO_HELMET_PRESETS, ...HELMET_COLOR_PRESETS.slice(0, 3)].map((hex) => {
                         const activeColor = (
                           career.customDriver.helmetColor || '#FF6B00'
                         ).toUpperCase();
@@ -817,26 +842,48 @@ export function CareerScreen({
               </div>
 
               {!isCompleted ? (
-                <div className="p-2.5 sm:p-3 rounded-xl bg-[#152032] border border-white/12 flex items-center gap-3 shrink-0">
-                  <CircuitOutlineSvg
-                    circuitId={nextCircuitId}
-                    className="w-12 h-12 sm:w-14 sm:h-14 shrink-0"
-                  />
-                  <div className="flex-1 min-w-0">
-                    <div className="text-[10px] font-display font-bold uppercase tracking-wider text-red-400">
-                      {t.nextGpLabel} · {String(career.currentRound + 1).padStart(2, '0')}
-                    </div>
-                    <div className="flex items-center gap-1.5 font-display text-xs sm:text-sm font-bold text-white">
-                      <CountryFlag code={CIRCUIT_COUNTRY_CODE[nextCircuitId]} size="xs" />
-                      <span className="truncate">
-                        {nextCircuitInfo.country} · {nextCircuitInfo.name}
-                      </span>
-                    </div>
-                    <div className="text-[11px] text-white/65 truncate">
-                      {nextCircuitInfo.stats}
+                <>
+                  <div className="p-2.5 sm:p-3 rounded-xl bg-[#152032] border border-white/12 flex items-center gap-3 shrink-0">
+                    <CircuitOutlineSvg
+                      circuitId={nextCircuitId}
+                      className="w-12 h-12 sm:w-14 sm:h-14 shrink-0"
+                    />
+                    <div className="flex-1 min-w-0">
+                      <div className="text-[10px] font-display font-bold uppercase tracking-wider text-red-400">
+                        {t.nextGpLabel} · {String(career.currentRound + 1).padStart(2, '0')}
+                      </div>
+                      <div className="flex items-center gap-1.5 font-display text-xs sm:text-sm font-bold text-white">
+                        <CountryFlag code={CIRCUIT_COUNTRY_CODE[nextCircuitId]} size="xs" />
+                        <span className="truncate">
+                          {nextCircuitInfo.country} · {nextCircuitInfo.name}
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-white/65 truncate">
+                        {nextCircuitInfo.stats}
+                      </div>
                     </div>
                   </div>
-                </div>
+                  <div className="p-2 rounded-xl bg-[#152032] border border-white/12 shrink-0 flex flex-col gap-1.5">
+                    <CircuitPreviewWindow
+                      circuitId={previewCircuitId}
+                      alt={previewCircuitInfo.name}
+                      className="w-full"
+                    />
+                    {previewCircuitId !== nextCircuitId && (
+                      <div className="flex items-center justify-between gap-2 px-0.5 text-[11px] text-white/75">
+                        <div className="flex items-center gap-1.5 min-w-0 font-display font-bold truncate">
+                          <CountryFlag code={CIRCUIT_COUNTRY_CODE[previewCircuitId]} size="xs" />
+                          <span className="truncate">
+                            {previewCircuitInfo.country} · {previewCircuitInfo.name}
+                          </span>
+                        </div>
+                        <span className="text-[10px] text-white/55 truncate shrink-0">
+                          {previewCircuitInfo.stats}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                </>
               ) : (
                 <div className="p-3 rounded-xl bg-emerald-950/60 border border-emerald-400/40 flex items-center gap-3 shrink-0">
                   <Trophy className="w-5 h-5 text-amber-400 shrink-0" />
@@ -1328,15 +1375,20 @@ export function CareerScreen({
                       const res = career.results[idx];
                       const isNext = career.started && idx === career.currentRound && !isCompleted;
                       const info = t.circuits[cid];
+                      const isPreviewed = previewCircuitId === cid;
                       return (
-                        <div
+                        <button
                           key={cid}
-                          className={`flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-lg border text-xs ${
-                            isNext
-                              ? 'bg-red-600/20 border-red-500/60 text-white'
-                              : res
-                                ? 'bg-[#1a263b] border-white/12 text-white/90'
-                                : 'bg-[#101827] border-white/8 text-white/70'
+                          type="button"
+                          onClick={() => setPreviewCircuitId(cid)}
+                          className={`flex items-center justify-between gap-1.5 px-2 py-1.5 rounded-lg border text-left text-xs transition-colors cursor-pointer ${
+                            isPreviewed
+                              ? 'bg-red-600/25 border-red-400 text-white'
+                              : isNext
+                                ? 'bg-red-600/20 border-red-500/60 text-white hover:bg-red-600/30'
+                                : res
+                                  ? 'bg-[#1a263b] border-white/12 text-white/90 hover:bg-white/10'
+                                  : 'bg-[#101827] border-white/8 text-white/70 hover:bg-white/10'
                           }`}
                         >
                           <div className="flex items-center gap-1.5 min-w-0">
@@ -1362,7 +1414,7 @@ export function CareerScreen({
                           ) : (
                             <Check className="w-3 h-3 text-transparent shrink-0" />
                           )}
-                        </div>
+                        </button>
                       );
                     })}
                   </div>

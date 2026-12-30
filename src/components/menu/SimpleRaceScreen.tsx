@@ -1,4 +1,5 @@
 import { ArrowLeft, Flag, Play } from 'lucide-react';
+import { useEffect } from 'react';
 import { CIRCUIT_COUNTRY_CODE } from '../../data/countries';
 import { OFFICIAL_CIRCUIT_ORDER } from '../../data/season';
 import { getTireCompound, TIRE_COMPOUNDS } from '../../data/tires';
@@ -7,6 +8,7 @@ import { CircuitId, GameSettings, LapCount, WeatherMode } from '../../types/game
 import { CountryFlag } from '../CountryFlag';
 import { getTireCompoundLabel, TireBadgeIcon } from '../TireBadgeIcon';
 import { CircuitOutlineSvg } from './CircuitOutlineSvg';
+import { CircuitPreviewWindow } from './CircuitPreviewWindow';
 
 const LAP_OPTIONS: LapCount[] = [1, 3, 5, 10, 15, 20, 25];
 
@@ -15,9 +17,11 @@ interface SimpleRaceScreenProps {
   totalLaps: LapCount;
   t: TranslationDict;
   onBack: () => void;
+  isLaunching?: boolean;
   onUpdateSettings: (partial: Partial<GameSettings>) => void;
   onChangeTotalLaps: (laps: LapCount) => void;
   onStartSimpleRace: () => void;
+  onPrefetchTrack?: (circuitId: CircuitId) => void;
 }
 
 export function SimpleRaceScreen({
@@ -25,12 +29,18 @@ export function SimpleRaceScreen({
   totalLaps,
   t,
   onBack,
+  isLaunching = false,
   onUpdateSettings,
   onChangeTotalLaps,
   onStartSimpleRace,
+  onPrefetchTrack,
 }: SimpleRaceScreenProps) {
   const activeCircuit = t.circuits[settings.circuitId] || t.circuits.melbourne;
   const activeIdx = Math.max(0, OFFICIAL_CIRCUIT_ORDER.indexOf(settings.circuitId));
+
+  useEffect(() => {
+    onPrefetchTrack?.(settings.circuitId);
+  }, [settings.circuitId, onPrefetchTrack]);
 
   return (
     <div className="fixed inset-0 z-30 flex flex-col bg-[#0e1522] text-white">
@@ -55,8 +65,9 @@ export function SimpleRaceScreen({
 
         <button
           type="button"
+          disabled={isLaunching}
           onClick={onStartSimpleRace}
-          className="flex items-center gap-1.5 px-4 sm:px-5 py-1.5 rounded-lg bg-gradient-to-r from-[#ff4500] to-[#ff6a00] hover:brightness-110 font-display text-xs sm:text-sm font-bold italic tracking-wider text-white shadow-lg transition-all shrink-0"
+          className="flex items-center gap-1.5 px-4 sm:px-5 py-1.5 rounded-lg bg-gradient-to-r from-[#ff4500] to-[#ff6a00] hover:brightness-110 disabled:opacity-60 disabled:cursor-wait font-display text-xs sm:text-sm font-bold italic tracking-wider text-white shadow-lg transition-all shrink-0"
         >
           <Play className="w-3.5 h-3.5 fill-current" />
           <span>{t.raceBtn}</span>
@@ -108,25 +119,32 @@ export function SimpleRaceScreen({
 
           {/* Right Column: Live Track Preview + Compact Laps, Weather & Starting Tire */}
           <div className="min-[520px]:col-span-5 flex flex-col gap-2 min-h-0 overflow-y-auto modal-scroll pr-0.5">
-            <div className="p-2.5 sm:p-3 rounded-xl bg-[#152032] border border-white/12 flex items-center gap-3 shrink-0">
-              <CircuitOutlineSvg
-                circuitId={settings.circuitId}
-                className="w-14 h-14 sm:w-20 sm:h-20 shrink-0"
-              />
-              <div className="flex-1 min-w-0">
-                <div className="flex items-center gap-1.5 text-[10px] sm:text-[11px] font-display font-bold uppercase tracking-wider text-red-400">
-                  <span>{String(activeIdx + 1).padStart(2, '0')} ·</span>
-                  <CountryFlag code={CIRCUIT_COUNTRY_CODE[settings.circuitId]} size="xs" />
-                  <span className="truncate">{activeCircuit.country}</span>
-                </div>
-                <div className="font-display text-sm sm:text-base font-bold text-white truncate">
-                  {activeCircuit.name}
-                </div>
-                <div className="text-[11px] text-white/70 truncate">{activeCircuit.stats}</div>
-                <div className="text-[10px] text-white/55 truncate">
-                  {activeCircuit.direction} · {activeCircuit.pitLaneSide}
+            <div className="p-2.5 sm:p-3 rounded-xl bg-[#152032] border border-white/12 flex items-center gap-2.5 sm:gap-3 shrink-0">
+              <div className="flex items-center gap-2 sm:gap-2.5 flex-1 min-w-0">
+                <CircuitOutlineSvg
+                  circuitId={settings.circuitId}
+                  className="hidden sm:block w-11 h-11 lg:w-14 lg:h-14 shrink-0"
+                />
+                <div className="flex-1 min-w-0">
+                  <div className="flex items-center gap-1.5 text-[10px] sm:text-[11px] font-display font-bold uppercase tracking-wider text-red-400">
+                    <span>{String(activeIdx + 1).padStart(2, '0')} ·</span>
+                    <CountryFlag code={CIRCUIT_COUNTRY_CODE[settings.circuitId]} size="xs" />
+                    <span className="truncate">{activeCircuit.country}</span>
+                  </div>
+                  <div className="font-display text-sm sm:text-base font-bold text-white truncate">
+                    {activeCircuit.name}
+                  </div>
+                  <div className="text-[11px] text-white/70 truncate">{activeCircuit.stats}</div>
+                  <div className="text-[10px] text-white/55 truncate">
+                    {activeCircuit.direction} · {activeCircuit.pitLaneSide}
+                  </div>
                 </div>
               </div>
+              <CircuitPreviewWindow
+                circuitId={settings.circuitId}
+                alt={activeCircuit.name}
+                className="w-[116px] sm:w-[136px] lg:w-[168px] shrink-0"
+              />
             </div>
 
             <div className="flex-1 min-h-0 p-2.5 sm:p-3.5 rounded-xl bg-[#152032] border border-white/12 flex flex-col justify-between gap-2">

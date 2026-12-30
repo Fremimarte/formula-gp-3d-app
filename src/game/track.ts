@@ -100,6 +100,7 @@ export interface BuiltTrack {
     hintIndex: number | undefined,
     out: ProjectPointResult
   ) => ProjectPointResult;
+  resetDynamicState?: () => void;
   dispose: () => void;
 }
 
@@ -4224,7 +4225,11 @@ export const CIRCUIT_DEFINITIONS: Record<CircuitId, CircuitDefinition> = {
   },
 };
 
+const previewPathCache = new Map<CircuitId, MinimapPoint[]>();
+
 export function getCircuitPreviewPath(circuitId: CircuitId): MinimapPoint[] {
+  const cached = previewPathCache.get(circuitId);
+  if (cached) return cached;
   const def = CIRCUIT_DEFINITIONS[circuitId] || CIRCUIT_DEFINITIONS.interlagos;
   const pts = def.controlPoints.map(([x, y, z]) => new THREE.Vector3(x, y, z));
   const curve = new THREE.CatmullRomCurve3(pts, true, 'catmullrom', 0.42);
@@ -4243,10 +4248,272 @@ export function getCircuitPreviewPath(circuitId: CircuitId): MinimapPoint[] {
   const maxSpan = Math.max(spanX, spanZ);
   const offsetX = (maxSpan - spanX) * 0.5;
   const offsetZ = (maxSpan - spanZ) * 0.5;
-  return raw.map((p) => ({
+  const out = raw.map((p) => ({
     x: (p.x - minX + offsetX) / maxSpan,
     y: (p.z - minZ + offsetZ) / maxSpan,
   }));
+  previewPathCache.set(def.id, out);
+  return out;
+}
+
+const TRACK_SAMPLE_COUNT = 800;
+const MAX_CACHED_TRACK_PREP = 6;
+
+export interface TrackPrepData {
+  circuitId: CircuitId;
+  scaleXZ: number;
+  curve: THREE.CatmullRomCurve3;
+  totalLength: number;
+  sampleCount: number;
+  samples: TrackSample[];
+  minX: number;
+  maxX: number;
+  minZ: number;
+  maxZ: number;
+  centerX: number;
+  centerZ: number;
+  maxRadial: number;
+  extraRadius: number;
+  spanX: number;
+  spanZ: number;
+  maxSpan: number;
+  offsetX: number;
+  offsetZ: number;
+  minimapPath: MinimapPoint[];
+  lastUsed: number;
+}
+
+const trackPrepCache = new Map<CircuitId, TrackPrepData>();
+let trackPrepLruClock = 0;
+
+function storeTrackPrepInCache(data: TrackPrepData): TrackPrepData {
+  data.lastUsed = ++trackPrepLruClock;
+  trackPrepCache.set(data.circuitId, data);
+  if (trackPrepCache.size > MAX_CACHED_TRACK_PREP) {
+    let oldestKey: CircuitId | null = null;
+    let oldestUse = Infinity;
+    trackPrepCache.forEach((entry, key) => {
+      if (entry.lastUsed < oldestUse) {
+        oldestUse = entry.lastUsed;
+        oldestKey = key;
+      }
+    });
+    if (oldestKey) {
+      trackPrepCache.delete(oldestKey);
+    }
+  }
+  return data;
+}
+
+export function getCachedTrackPrep(circuitId: CircuitId): TrackPrepData | null {
+  const def = CIRCUIT_DEFINITIONS[circuitId] || CIRCUIT_DEFINITIONS.interlagos;
+  const entry = trackPrepCache.get(def.id);
+  if (!entry) return null;
+  entry.lastUsed = ++trackPrepLruClock;
+  return entry;
+}
+
+export function getTrackMaterialConfig(circuitId: CircuitId) {
+  const def = CIRCUIT_DEFINITIONS[circuitId] || CIRCUIT_DEFINITIONS.interlagos;
+  return {
+    circuitId: def.id,
+    pitSide: def.pitSide,
+    halfWidth: def.halfWidth ?? 9.0,
+    wallOffset: def.wallOffset ?? 14.2,
+    urbanMode: Boolean(def.urbanMode),
+    desertMode: Boolean(def.desertMode),
+    nightMode: Boolean(def.desertMode) || Boolean(def.nightMode),
+    mediterraneanMode: Boolean(def.mediterraneanMode),
+    coastalDuneMode: Boolean(def.coastalDuneMode),
+    targetLengthM: def.targetLengthM,
+  };
+}
+
+function buildTrackSampleRange(
+  def: CircuitDefinition,
+  rawPoints: THREE.Vector3[],
+  totalLength: number,
+  samplesOut: TrackSample[],
+  startIdx: number,
+  endIdx: number
+): void {
+  const up = new THREE.Vector3(0, 1, 0);
+  const clampedEnd = Math.min(TRACK_SAMPLE_COUNT, endIdx);
+  for (let i = startIdx; i < clampedEnd; i++) {
+    const pPrev = rawPoints[(i - 1 + TRACK_SAMPLE_COUNT) % TRACK_SAMPLE_COUNT];
+    const pCurr = rawPoints[i];
+    const pNext = rawPoints[(i + 1) % TRACK_SAMPLE_COUNT];
+
+    const tangent = new THREE.Vector3().subVectors(pNext, pPrev).normalize();
+    const flatRight = new THREE.Vector3().crossVectors(tangent, up).normalize();
+    const t = i / TRACK_SAMPLE_COUNT;
+    const bankAngle = def.getBankAngle ? def.getBankAngle(t) : 0;
+    let right = flatRight;
+    if (bankAngle !== 0) {
+      const flatUp = new THREE.Vector3().crossVectors(flatRight, tangent).normalize();
+      right = flatRight
+        .clone()
+        .multiplyScalar(Math.cos(bankAngle))
+        .addScaledVector(flatUp, -Math.sin(bankAngle))
+        .normalize();
+    }
+
+    const dx1 = pCurr.x - pPrev.x;
+    const dz1 = pCurr.z - pPrev.z;
+    const len1 = Math.hypot(dx1, dz1) || 1;
+    const dx2 = pNext.x - pCurr.x;
+    const dz2 = pNext.z - pCurr.z;
+    const len2 = Math.hypot(dx2, dz2) || 1;
+    const crossY = (dx1 / len1) * (dz2 / len2) - (dz1 / len1) * (dx2 / len2);
+    const stepDist = (len1 + len2) * 0.5;
+    const curvature = (crossY / Math.max(1, stepDist)) * 32;
+    const drsZone = def.getDrsZone(t);
+
+    samplesOut.push({
+      index: i,
+      t,
+      distance: t * totalLength,
+      point: pCurr.clone(),
+      tangent,
+      right,
+      curvature,
+      drsZone,
+      bankAngle,
+    });
+  }
+}
+
+function finalizeTrackPrep(
+  def: CircuitDefinition,
+  scaleXZ: number,
+  curve: THREE.CatmullRomCurve3,
+  totalLength: number,
+  samples: TrackSample[]
+): TrackPrepData {
+  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    if (s.point.x < minX) minX = s.point.x;
+    if (s.point.x > maxX) maxX = s.point.x;
+    if (s.point.z < minZ) minZ = s.point.z;
+    if (s.point.z > maxZ) maxZ = s.point.z;
+  }
+  const centerX = (minX + maxX) * 0.5;
+  const centerZ = (minZ + maxZ) * 0.5;
+  let maxRadial = 0;
+  for (let i = 0; i < samples.length; i++) {
+    const s = samples[i];
+    const r = Math.hypot(s.point.x - centerX, s.point.z - centerZ);
+    if (r > maxRadial) maxRadial = r;
+  }
+  const extraRadius = Math.max(0, maxRadial - 760);
+  const pad = 35;
+  minX -= pad; maxX += pad; minZ -= pad; maxZ += pad;
+  const spanX = maxX - minX;
+  const spanZ = maxZ - minZ;
+  const maxSpan = Math.max(spanX, spanZ);
+  const offsetX = (maxSpan - spanX) * 0.5;
+  const offsetZ = (maxSpan - spanZ) * 0.5;
+
+  const minimapPath: MinimapPoint[] = [];
+  for (let i = 0; i < TRACK_SAMPLE_COUNT; i += 4) {
+    minimapPath.push({
+      x: (samples[i].point.x - minX + offsetX) / maxSpan,
+      y: (samples[i].point.z - minZ + offsetZ) / maxSpan,
+    });
+  }
+
+  return storeTrackPrepInCache({
+    circuitId: def.id,
+    scaleXZ,
+    curve,
+    totalLength,
+    sampleCount: TRACK_SAMPLE_COUNT,
+    samples,
+    minX,
+    maxX,
+    minZ,
+    maxZ,
+    centerX,
+    centerZ,
+    maxRadial,
+    extraRadius,
+    spanX,
+    spanZ,
+    maxSpan,
+    offsetX,
+    offsetZ,
+    minimapPath,
+    lastUsed: 0,
+  });
+}
+
+export function computeTrackPrep(circuitId: CircuitId): TrackPrepData {
+  const existing = getCachedTrackPrep(circuitId);
+  if (existing) return existing;
+  const def = CIRCUIT_DEFINITIONS[circuitId] || CIRCUIT_DEFINITIONS.interlagos;
+  const initialPts = def.controlPoints.map(([x, y, z]) => new THREE.Vector3(x, y, z));
+  const initialCurve = new THREE.CatmullRomCurve3(initialPts, true, 'catmullrom', 0.42);
+  const rawLen = initialCurve.getLength();
+  const scaleXZ = def.targetLengthM / rawLen;
+  const curvePts = def.controlPoints.map(
+    ([x, y, z]) => new THREE.Vector3(x * scaleXZ, y, z * scaleXZ)
+  );
+  const curve = new THREE.CatmullRomCurve3(curvePts, true, 'catmullrom', 0.42);
+  const totalLength = curve.getLength();
+  const rawPoints = curve.getSpacedPoints(TRACK_SAMPLE_COUNT);
+  const samples: TrackSample[] = [];
+  buildTrackSampleRange(def, rawPoints, totalLength, samples, 0, TRACK_SAMPLE_COUNT);
+  getCircuitPreviewPath(def.id);
+  return finalizeTrackPrep(def, scaleXZ, curve, totalLength, samples);
+}
+
+/**
+ * Pure CPU incremental builder used by background prefetch so selecting a track in the menu
+ * never blocks the UI thread and can be cancelled cleanly at any step.
+ */
+export function createTrackPrepStepper(circuitId: CircuitId): () => TrackPrepData | null {
+  const def = CIRCUIT_DEFINITIONS[circuitId] || CIRCUIT_DEFINITIONS.interlagos;
+  let stage = 0;
+  let scaleXZ = 1;
+  let curve: THREE.CatmullRomCurve3 | null = null;
+  let totalLength = 0;
+  let rawPoints: THREE.Vector3[] | null = null;
+  const samples: TrackSample[] = [];
+
+  return () => {
+    const existing = getCachedTrackPrep(def.id);
+    if (existing) return existing;
+    if (stage === 0) {
+      const initialPts = def.controlPoints.map(([x, y, z]) => new THREE.Vector3(x, y, z));
+      const initialCurve = new THREE.CatmullRomCurve3(initialPts, true, 'catmullrom', 0.42);
+      const rawLen = initialCurve.getLength();
+      scaleXZ = def.targetLengthM / rawLen;
+      const curvePts = def.controlPoints.map(
+        ([x, y, z]) => new THREE.Vector3(x * scaleXZ, y, z * scaleXZ)
+      );
+      curve = new THREE.CatmullRomCurve3(curvePts, true, 'catmullrom', 0.42);
+      totalLength = curve.getLength();
+      rawPoints = curve.getSpacedPoints(TRACK_SAMPLE_COUNT);
+      stage = 1;
+      return null;
+    }
+    if (stage === 1 && rawPoints) {
+      buildTrackSampleRange(def, rawPoints, totalLength, samples, 0, 400);
+      stage = 2;
+      return null;
+    }
+    if (stage === 2 && rawPoints) {
+      buildTrackSampleRange(def, rawPoints, totalLength, samples, 400, TRACK_SAMPLE_COUNT);
+      stage = 3;
+      return null;
+    }
+    if (curve) {
+      getCircuitPreviewPath(def.id);
+      return finalizeTrackPrep(def, scaleXZ, curve, totalLength, samples);
+    }
+    return null;
+  };
 }
 
 export function buildRedBullRingTrack(
@@ -4254,6 +4521,129 @@ export function buildRedBullRingTrack(
   enableShadows: boolean
 ): BuiltTrack {
   return buildCircuitTrack('austria', maxAnisotropy, enableShadows);
+}
+
+interface BuiltTrackCacheEntry {
+  key: string;
+  track: BuiltTrack;
+  inUseCount: number;
+  lastUsed: number;
+  invalidated: boolean;
+}
+
+const builtTrackCache = new Map<string, BuiltTrackCacheEntry>();
+const builtTrackToEntry = new WeakMap<BuiltTrack, BuiltTrackCacheEntry>();
+let builtTrackLruClock = 0;
+
+function getMaxCachedBuiltTracks(): number {
+  if (typeof window === 'undefined') return 2;
+  const isMobile =
+    window.matchMedia?.('(pointer: coarse)').matches ||
+    /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
+  return isMobile ? 2 : 3;
+}
+
+function makeBuiltTrackCacheKey(
+  circuitId: CircuitId,
+  maxAnisotropy: number,
+  enableShadows: boolean
+): string {
+  const def = CIRCUIT_DEFINITIONS[circuitId] || CIRCUIT_DEFINITIONS.interlagos;
+  const anisoBucket = Math.min(16, Math.max(1, Math.round(maxAnisotropy)));
+  return `${def.id}|${enableShadows ? 1 : 0}|${anisoBucket}`;
+}
+
+function evictUnusedBuiltTracksIfNeeded(): void {
+  const maxEntries = getMaxCachedBuiltTracks();
+  while (builtTrackCache.size > maxEntries) {
+    let oldestKey: string | null = null;
+    let oldestEntry: BuiltTrackCacheEntry | null = null;
+    builtTrackCache.forEach((entry, key) => {
+      if (entry.inUseCount === 0 && (!oldestEntry || entry.lastUsed < oldestEntry.lastUsed)) {
+        oldestKey = key;
+        oldestEntry = entry;
+      }
+    });
+    if (!oldestKey || !oldestEntry) break;
+    builtTrackCache.delete(oldestKey);
+    const toDispose = oldestEntry as BuiltTrackCacheEntry;
+    toDispose.track.group.parent?.remove(toDispose.track.group);
+    if (!toDispose.invalidated) {
+      toDispose.track.dispose();
+    }
+  }
+}
+
+/**
+ * Acquires a built circuit track from the reference-counted LRU cache so geometries,
+ * base materials, and procedural textures are reused across Qualifying, Formation, Race,
+ * and revisited circuits without rebuilding them.
+ */
+export function acquireCachedCircuitTrack(
+  circuitId: CircuitId,
+  maxAnisotropy: number,
+  enableShadows: boolean
+): { track: BuiltTrack; cacheHit: boolean } {
+  const key = makeBuiltTrackCacheKey(circuitId, maxAnisotropy, enableShadows);
+  const existing = builtTrackCache.get(key);
+  if (existing && !existing.invalidated) {
+    existing.inUseCount++;
+    existing.lastUsed = ++builtTrackLruClock;
+    existing.track.resetDynamicState?.();
+    return { track: existing.track, cacheHit: true };
+  }
+  const track = buildCircuitTrack(circuitId, maxAnisotropy, enableShadows);
+  const entry: BuiltTrackCacheEntry = {
+    key,
+    track,
+    inUseCount: 1,
+    lastUsed: ++builtTrackLruClock,
+    invalidated: false,
+  };
+  builtTrackCache.set(key, entry);
+  builtTrackToEntry.set(track, entry);
+  evictUnusedBuiltTracksIfNeeded();
+  return { track, cacheHit: false };
+}
+
+/**
+ * Detaches and returns a built track to the LRU cache instead of disposing its heavy GPU
+ * resources immediately. Only disposes if invalidated or evicted while unused.
+ */
+export function releaseCachedCircuitTrack(track: BuiltTrack | null | undefined): void {
+  if (!track) return;
+  track.group.parent?.remove(track.group);
+  const entry = builtTrackToEntry.get(track);
+  if (!entry) {
+    track.dispose();
+    return;
+  }
+  entry.inUseCount = Math.max(0, entry.inUseCount - 1);
+  entry.lastUsed = ++builtTrackLruClock;
+  if (entry.invalidated) {
+    if (builtTrackCache.get(entry.key) === entry) {
+      builtTrackCache.delete(entry.key);
+    }
+    return;
+  }
+  evictUnusedBuiltTracksIfNeeded();
+}
+
+/**
+ * Invalidates cached tracks (for example on WebGL context loss) so future mounts rebuild
+ * fresh GPU buffers and textures. Never calls dispose on dead GL handles when disposeUnused=false.
+ */
+export function invalidateBuiltTrackCache(disposeUnused = true): void {
+  builtTrackCache.forEach((entry, key) => {
+    entry.invalidated = true;
+    builtTrackCache.delete(key);
+    if (entry.inUseCount === 0) {
+      entry.track.group.parent?.remove(entry.track.group);
+      if (disposeUnused) {
+        entry.track.dispose();
+      }
+    }
+  });
 }
 
 export function buildCircuitTrack(
@@ -4266,19 +4656,31 @@ export function buildCircuitTrack(
   const group = new THREE.Group();
   const disposables: Array<{ dispose: () => void }> = [];
 
-  // Build initial spline & scale XZ uniformly so total 3D arc length matches official circuit length
-  const initialPts = def.controlPoints.map(([x, y, z]) => new THREE.Vector3(x, y, z));
-  const initialCurve = new THREE.CatmullRomCurve3(initialPts, true, 'catmullrom', 0.42);
-  const rawLen = initialCurve.getLength();
-  const scaleXZ = def.targetLengthM / rawLen;
+  // Reuse pre-prepared spline, samples, bounds & minimap path when available (zero redundant CPU math)
+  const prep = getCachedTrackPrep(def.id) ?? computeTrackPrep(def.id);
+  const {
+    scaleXZ,
+    curve,
+    totalLength,
+    sampleCount: SAMPLE_COUNT,
+    samples,
+    minX,
+    maxX,
+    minZ,
+    maxZ,
+    centerX,
+    centerZ,
+    maxRadial,
+    extraRadius,
+    spanX,
+    spanZ,
+    maxSpan,
+    offsetX,
+    offsetZ,
+    minimapPath,
+  } = prep;
+  const up = new THREE.Vector3(0, 1, 0);
 
-  const curvePts = def.controlPoints.map(
-    ([x, y, z]) => new THREE.Vector3(x * scaleXZ, y, z * scaleXZ)
-  );
-  const curve = new THREE.CatmullRomCurve3(curvePts, true, 'catmullrom', 0.42);
-  const totalLength = curve.getLength();
-
-  const SAMPLE_COUNT = 800;
   const isMobileTrackPerf =
     typeof window !== 'undefined' &&
     (window.matchMedia?.('(pointer: coarse)').matches ||
@@ -4309,79 +4711,6 @@ export function buildCircuitTrack(
     tVal <= bridgeDeckSpan[1];
   let ferrisRotorMesh: THREE.Mesh | null = null;
 
-  const rawPoints = curve.getSpacedPoints(SAMPLE_COUNT);
-  const samples: TrackSample[] = [];
-  const up = new THREE.Vector3(0, 1, 0);
-
-  for (let i = 0; i < SAMPLE_COUNT; i++) {
-    const pPrev = rawPoints[(i - 1 + SAMPLE_COUNT) % SAMPLE_COUNT];
-    const pCurr = rawPoints[i];
-    const pNext = rawPoints[(i + 1) % SAMPLE_COUNT];
-
-    const tangent = new THREE.Vector3().subVectors(pNext, pPrev).normalize();
-    const flatRight = new THREE.Vector3().crossVectors(tangent, up).normalize();
-    const t = i / SAMPLE_COUNT;
-    const bankAngle = def.getBankAngle ? def.getBankAngle(t) : 0;
-    let right = flatRight;
-    if (bankAngle !== 0) {
-      const flatUp = new THREE.Vector3().crossVectors(flatRight, tangent).normalize();
-      right = flatRight
-        .clone()
-        .multiplyScalar(Math.cos(bankAngle))
-        .addScaledVector(flatUp, -Math.sin(bankAngle))
-        .normalize();
-    }
-
-    // Horizontal XZ curvature normalized by segment step length (+ right turn, - left turn)
-    const dx1 = pCurr.x - pPrev.x;
-    const dz1 = pCurr.z - pPrev.z;
-    const len1 = Math.hypot(dx1, dz1) || 1;
-    const dx2 = pNext.x - pCurr.x;
-    const dz2 = pNext.z - pCurr.z;
-    const len2 = Math.hypot(dx2, dz2) || 1;
-    const crossY = (dx1 / len1) * (dz2 / len2) - (dz1 / len1) * (dx2 / len2);
-    const stepDist = (len1 + len2) * 0.5;
-    const curvature = (crossY / Math.max(1, stepDist)) * 32;
-
-    const drsZone = def.getDrsZone(t);
-
-    samples.push({
-      index: i,
-      t,
-      distance: t * totalLength,
-      point: pCurr.clone(),
-      tangent,
-      right,
-      curvature,
-      drsZone,
-      bankAngle,
-    });
-  }
-
-  // Minimap bounds & circuit center
-  let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
-  for (const s of samples) {
-    if (s.point.x < minX) minX = s.point.x;
-    if (s.point.x > maxX) maxX = s.point.x;
-    if (s.point.z < minZ) minZ = s.point.z;
-    if (s.point.z > maxZ) maxZ = s.point.z;
-  }
-  const centerX = (minX + maxX) * 0.5;
-  const centerZ = (minZ + maxZ) * 0.5;
-  let maxRadial = 0;
-  for (const s of samples) {
-    const r = Math.hypot(s.point.x - centerX, s.point.z - centerZ);
-    if (r > maxRadial) maxRadial = r;
-  }
-  const extraRadius = Math.max(0, maxRadial - 760);
-  const pad = 35;
-  minX -= pad; maxX += pad; minZ -= pad; maxZ += pad;
-  const spanX = maxX - minX;
-  const spanZ = maxZ - minZ;
-  const maxSpan = Math.max(spanX, spanZ);
-  const offsetX = (maxSpan - spanX) * 0.5;
-  const offsetZ = (maxSpan - spanZ) * 0.5;
-
   const worldToMinimapInto = (wx: number, wz: number, out: MinimapPoint): MinimapPoint => {
     out.x = (wx - minX + offsetX) / maxSpan;
     out.y = (wz - minZ + offsetZ) / maxSpan;
@@ -4392,11 +4721,6 @@ export function buildCircuitTrack(
     x: (wx - minX + offsetX) / maxSpan,
     y: (wz - minZ + offsetZ) / maxSpan,
   });
-
-  const minimapPath: MinimapPoint[] = [];
-  for (let i = 0; i < SAMPLE_COUNT; i += 4) {
-    minimapPath.push(worldToMinimap(samples[i].point.x, samples[i].point.z));
-  }
 
   const toPitParam = (t: number) => (t > 0.5 ? t - 1 : t);
 
@@ -5759,15 +6083,15 @@ export function buildCircuitTrack(
     map: asphaltTex,
     ...(isNightLit
       ? {
-          emissive: new THREE.Color(0x4e5562),
+          emissive: new THREE.Color(0x464d59),
           emissiveMap: asphaltTex,
-          emissiveIntensity: 0.44,
+          emissiveIntensity: 0.4,
         }
       : {}),
-    roughness: 0.92,
+    roughness: 0.95,
     metalness: 0.0,
-    specularIntensity: 0.06,
-    envMapIntensity: isNightLit ? 0.35 : 0.25,
+    specularIntensity: 0.04,
+    envMapIntensity: isNightLit ? 0.28 : 0.2,
     side: THREE.DoubleSide,
     polygonOffset: true,
     polygonOffsetFactor: -2,
@@ -6942,36 +7266,64 @@ export function buildCircuitTrack(
     flatShading: true,
   });
   disposables.push(returnWallMat, returnPlinthMat, returnCapMat);
-  for (const edgeP of [P_GARAGE_OPEN, P_GARAGE_CLOSE]) {
+  const retUnitGeo = new THREE.BoxGeometry(1, 1, 1);
+  const retEdgeParams = [P_GARAGE_OPEN, P_GARAGE_CLOSE];
+  const retPlinthInst = new THREE.InstancedMesh(retUnitGeo, returnPlinthMat, retEdgeParams.length);
+  const retBodyInst = new THREE.InstancedMesh(retUnitGeo, returnWallMat, retEdgeParams.length);
+  const retCapInst = new THREE.InstancedMesh(retUnitGeo, returnCapMat, retEdgeParams.length);
+  const retDummy = new THREE.Object3D();
+  const retRtTmp = new THREE.Vector3();
+  const retMidTmp = new THREE.Vector3();
+  const retChildLocal = new THREE.Matrix4();
+  const retParentMat = new THREE.Matrix4();
+  for (let ri = 0; ri < retEdgeParams.length; ri++) {
+    const edgeP = retEdgeParams[ri];
     const u = ((edgeP % 1) + 1) % 1;
     const pt = curve.getPointAt(u);
     const tang = curve.getTangentAt(u).normalize();
-    const rt = new THREE.Vector3().crossVectors(tang, up).normalize();
+    retRtTmp.crossVectors(tang, up).normalize();
     const outerWallLat = pitSide < 0 ? getLeftWallOffset(u, edgeP) : getRightWallOffset(edgeP, u);
     const garageFrontLat = pitSide * 27.08;
     const span = Math.max(0.5, Math.abs(outerWallLat - garageFrontLat));
-    const midPt = pt.clone().addScaledVector(rt, (outerWallLat + garageFrontLat) * 0.5);
-    const retGroup = new THREE.Group();
-    retGroup.position.set(midPt.x, midPt.y, midPt.z);
-    retGroup.rotation.order = 'YXZ';
-    retGroup.rotation.set(
+    retMidTmp.copy(pt).addScaledVector(retRtTmp, (outerWallLat + garageFrontLat) * 0.5);
+    retDummy.position.set(retMidTmp.x, retMidTmp.y, retMidTmp.z);
+    retDummy.rotation.order = 'YXZ';
+    retDummy.rotation.set(
       Math.asin(THREE.MathUtils.clamp(tang.y, -0.45, 0.45)),
       Math.atan2(-tang.x, -tang.z),
       0
     );
-    const retPlinthGeo = new THREE.BoxGeometry(span + 0.12, 0.60, 0.54);
-    const retBodyGeo = new THREE.BoxGeometry(span, 0.88, 0.42);
-    const retCapGeo = new THREE.BoxGeometry(span + 0.08, 0.14, 0.48);
-    const retPlinth = new THREE.Mesh(retPlinthGeo, returnPlinthMat);
-    retPlinth.position.set(0, -0.06, 0);
-    const retBody = new THREE.Mesh(retBodyGeo, returnWallMat);
-    retBody.position.set(0, 0.68, 0);
-    const retCap = new THREE.Mesh(retCapGeo, returnCapMat);
-    retCap.position.set(0, 1.19, 0);
-    retGroup.add(retPlinth, retBody, retCap);
-    group.add(retGroup);
-    disposables.push(retPlinthGeo, retBodyGeo, retCapGeo);
+    retDummy.scale.set(1, 1, 1);
+    retDummy.updateMatrix();
+    retParentMat.copy(retDummy.matrix);
+
+    retDummy.position.set(0, -0.06, 0);
+    retDummy.rotation.set(0, 0, 0);
+    retDummy.scale.set(span + 0.12, 0.60, 0.54);
+    retDummy.updateMatrix();
+    retChildLocal.multiplyMatrices(retParentMat, retDummy.matrix);
+    retPlinthInst.setMatrixAt(ri, retChildLocal);
+
+    retDummy.position.set(0, 0.68, 0);
+    retDummy.scale.set(span, 0.88, 0.42);
+    retDummy.updateMatrix();
+    retChildLocal.multiplyMatrices(retParentMat, retDummy.matrix);
+    retBodyInst.setMatrixAt(ri, retChildLocal);
+
+    retDummy.position.set(0, 1.19, 0);
+    retDummy.scale.set(span + 0.08, 0.14, 0.48);
+    retDummy.updateMatrix();
+    retChildLocal.multiplyMatrices(retParentMat, retDummy.matrix);
+    retCapInst.setMatrixAt(ri, retChildLocal);
   }
+  retPlinthInst.instanceMatrix.needsUpdate = true;
+  retBodyInst.instanceMatrix.needsUpdate = true;
+  retCapInst.instanceMatrix.needsUpdate = true;
+  retPlinthInst.computeBoundingSphere();
+  retBodyInst.computeBoundingSphere();
+  retCapInst.computeBoundingSphere();
+  group.add(retPlinthInst, retBodyInst, retCapInst);
+  disposables.push(retUnitGeo);
 
   // 7a. Continuous Seamless 3D F1 Sponsor Wall Ribbons (9-10 varied brands per circuit along straights only)
   const circuitSponsorCfg = CIRCUIT_SPONSORS[def.id];
@@ -7163,15 +7515,15 @@ export function buildCircuitTrack(
     map: asphaltTex,
     ...(isNightLit
       ? {
-          emissive: new THREE.Color(0x4e5562),
+          emissive: new THREE.Color(0x464d59),
           emissiveMap: asphaltTex,
-          emissiveIntensity: 0.44,
+          emissiveIntensity: 0.4,
         }
       : {}),
-    roughness: 0.92,
+    roughness: 0.95,
     metalness: 0.0,
-    specularIntensity: 0.06,
-    envMapIntensity: isNightLit ? 0.35 : 0.25,
+    specularIntensity: 0.04,
+    envMapIntensity: isNightLit ? 0.28 : 0.2,
     side: THREE.DoubleSide,
     polygonOffset: true,
     polygonOffsetFactor: -1,
@@ -7402,28 +7754,48 @@ export function buildCircuitTrack(
   });
   disposables.push(pitStandDarkMat, pitStandScreenMat);
 
-  for (const standP of [-0.025, -0.008, 0.008, 0.025]) {
+  const standPositions = [-0.025, -0.008, 0.008, 0.025];
+  const standDeskGeo = new THREE.BoxGeometry(1.3, 1.25, 4.4);
+  const standCanopyGeo = new THREE.BoxGeometry(1.8, 0.18, 4.8);
+  const standScreenGeo = new THREE.BoxGeometry(0.18, 0.45, 3.6);
+  const standDeskInst = new THREE.InstancedMesh(standDeskGeo, pitStandDarkMat, standPositions.length);
+  const standCanopyInst = new THREE.InstancedMesh(standCanopyGeo, pitWallMat, standPositions.length);
+  const standScreenInst = new THREE.InstancedMesh(standScreenGeo, pitStandScreenMat, standPositions.length);
+  const stDummy = new THREE.Object3D();
+  const stParentMat = new THREE.Matrix4();
+  const stLocalMat = new THREE.Matrix4();
+  const stPosTmp = new THREE.Vector3();
+  for (let si = 0; si < standPositions.length; si++) {
+    const standP = standPositions[si];
     const idx = ((Math.round(standP * SAMPLE_COUNT) % SAMPLE_COUNT) + SAMPLE_COUNT) % SAMPLE_COUNT;
     const s = samples[idx];
-    const stGroup = new THREE.Group();
-    const stPos = s.point.clone().addScaledVector(s.right, pitSide * 14.15);
-    stGroup.position.set(stPos.x, stPos.y, stPos.z);
-    stGroup.rotation.order = 'YXZ';
-    stGroup.rotation.set(
+    stPosTmp.copy(s.point).addScaledVector(s.right, pitSide * 14.15);
+    stDummy.position.set(stPosTmp.x, stPosTmp.y, stPosTmp.z);
+    stDummy.rotation.order = 'YXZ';
+    stDummy.rotation.set(
       Math.asin(THREE.MathUtils.clamp(s.tangent.y, -0.45, 0.45)),
       Math.atan2(-s.tangent.x, -s.tangent.z),
       0
     );
-    const desk = new THREE.Mesh(new THREE.BoxGeometry(1.3, 1.25, 4.4), pitStandDarkMat);
-    desk.position.set(0, 1.35, 0);
-    const canopy = new THREE.Mesh(new THREE.BoxGeometry(1.8, 0.18, 4.8), pitWallMat);
-    canopy.position.set(0, 2.75, 0);
-    const screen = new THREE.Mesh(new THREE.BoxGeometry(0.18, 0.45, 3.6), pitStandScreenMat);
-    screen.position.set(-pitSide * 0.45, 1.85, 0);
-    stGroup.add(desk, canopy, screen);
-    group.add(stGroup);
-    disposables.push(desk.geometry, canopy.geometry, screen.geometry);
+    stDummy.scale.set(1, 1, 1);
+    stDummy.updateMatrix();
+    stParentMat.copy(stDummy.matrix);
+
+    stLocalMat.makeTranslation(0, 1.35, 0).premultiply(stParentMat);
+    standDeskInst.setMatrixAt(si, stLocalMat);
+    stLocalMat.makeTranslation(0, 2.75, 0).premultiply(stParentMat);
+    standCanopyInst.setMatrixAt(si, stLocalMat);
+    stLocalMat.makeTranslation(-pitSide * 0.45, 1.85, 0).premultiply(stParentMat);
+    standScreenInst.setMatrixAt(si, stLocalMat);
   }
+  standDeskInst.instanceMatrix.needsUpdate = true;
+  standCanopyInst.instanceMatrix.needsUpdate = true;
+  standScreenInst.instanceMatrix.needsUpdate = true;
+  standDeskInst.computeBoundingSphere();
+  standCanopyInst.computeBoundingSphere();
+  standScreenInst.computeBoundingSphere();
+  group.add(standDeskInst, standCanopyInst, standScreenInst);
+  disposables.push(standDeskGeo, standCanopyGeo, standScreenGeo);
 
   // Concrete Paddock Apron + Compact Real-Scale Continuous F1 Pit Garages Wing (100% open frontage)
   const [apronMinLat, apronMaxLat] = ordPair(pitSide * 24.8, pitSide * 33.4);
@@ -7624,6 +7996,11 @@ export function buildCircuitTrack(
   disposables.push(pitBoxMarkMat, bayDoorGeo, bayFasciaGeo, baySeamGeo);
 
   const pitBoxes: Array<{ p: number; x: number; y: number; z: number; yaw: number; slopeX: number }> = [];
+  const bayDoorInst = new THREE.InstancedMesh(bayDoorGeo, garageDoorMat, 10);
+  const baySeamInst = new THREE.InstancedMesh(baySeamGeo, garageSeamMat, 9);
+  const bayDummy = new THREE.Object3D();
+  const bayParentMat = new THREE.Matrix4();
+  const bayChildMat = new THREE.Matrix4();
 
   for (let b = 0; b < 10; b++) {
     const bayP = -0.01625 + b * bayStepP;
@@ -7644,14 +8021,16 @@ export function buildCircuitTrack(
     pitBoxes.push({ p: bayP, x: boxPos.x, y: boxPos.y, z: boxPos.z, yaw: rotY, slopeX });
 
     // Contiguous Compact Garage Bay Frontage (open directly onto the pit apron, zero barrier blocking)
-    const bayGroup = new THREE.Group();
     const gPos = pt.clone().addScaledVector(rt, pitSide * 26.96);
-    bayGroup.position.set(gPos.x, gPos.y, gPos.z);
-    bayGroup.rotation.order = 'YXZ';
-    bayGroup.rotation.set(slopeX, rotY, 0);
+    bayDummy.position.set(gPos.x, gPos.y, gPos.z);
+    bayDummy.rotation.order = 'YXZ';
+    bayDummy.rotation.set(slopeX, rotY, 0);
+    bayDummy.scale.set(1, 1, 1);
+    bayDummy.updateMatrix();
+    bayParentMat.copy(bayDummy.matrix);
 
-    const door = new THREE.Mesh(bayDoorGeo, garageDoorMat);
-    door.position.set(0, 1.04, 0);
+    bayChildMat.makeTranslation(0, 1.04, 0).premultiply(bayParentMat);
+    bayDoorInst.setMatrixAt(b, bayChildMat);
 
     const accentMat = new THREE.MeshStandardMaterial({
       color: garageAccentColors[b % garageAccentColors.length],
@@ -7660,18 +8039,22 @@ export function buildCircuitTrack(
       envMapIntensity: 0.0,
     });
     const fascia = new THREE.Mesh(bayFasciaGeo, accentMat);
-    fascia.position.set(-pitSide * 0.02, 2.42, 0);
+    bayChildMat.makeTranslation(-pitSide * 0.02, 2.42, 0).premultiply(bayParentMat);
+    fascia.applyMatrix4(bayChildMat);
     bayFasciaMaterials.push(accentMat);
     disposables.push(accentMat);
+    group.add(fascia);
 
-    bayGroup.add(door, fascia);
     if (b < 9) {
-      const seam = new THREE.Mesh(baySeamGeo, garageSeamMat);
-      seam.position.set(0, 1.43, -bayWidthM * 0.5);
-      bayGroup.add(seam);
+      bayChildMat.makeTranslation(0, 1.43, -bayWidthM * 0.5).premultiply(bayParentMat);
+      baySeamInst.setMatrixAt(b, bayChildMat);
     }
-    group.add(bayGroup);
   }
+  bayDoorInst.instanceMatrix.needsUpdate = true;
+  baySeamInst.instanceMatrix.needsUpdate = true;
+  bayDoorInst.computeBoundingSphere();
+  baySeamInst.computeBoundingSphere();
+  group.add(bayDoorInst, baySeamInst);
 
   // Highlighted Active Player Pit Box Elevated Floating Wide Marker + Pit Wall Stop Board (updated cleanly per selected team/bodywork color)
   const activePitTargetMat = new THREE.MeshStandardMaterial({
@@ -8553,8 +8936,8 @@ export function buildCircuitTrack(
       side: THREE.DoubleSide,
     });
     const tunnelMesh = new THREE.Mesh(tunnelGeo, tunnelMat);
-    tunnelMesh.castShadow = enableShadows;
-    tunnelMesh.receiveShadow = enableShadows;
+    tunnelMesh.castShadow = !isMobileTrackPerf && enableShadows;
+    tunnelMesh.receiveShadow = !isMobileTrackPerf && enableShadows;
     group.add(tunnelMesh);
     disposables.push(tunnelGeo, tunnelMat);
 
@@ -9406,21 +9789,275 @@ export function buildCircuitTrack(
     disposables.push(bridgeGeo, bridgeMat);
   }
 
-  // 10. Architectural Low-Poly Grandstands & Flagship Pit Straight Double Grandstand Complex (2 merged draw calls)
+  // 10. Architectural Grandstands & Flagship Pit Straight Double Grandstand Complex (4 shared merged draw calls)
   const grandstandSpots: Array<{ x: number; z: number }> = [];
+
+  const createGrandstandConcreteTexture = (aniso: number): THREE.CanvasTexture => {
+    const c = document.createElement('canvas');
+    c.width = 256;
+    c.height = 256;
+    const ctx = c.getContext('2d')!;
+    ctx.fillStyle = '#cfd5de';
+    ctx.fillRect(0, 0, 256, 256);
+
+    let seed = 4109;
+    const rand = () => {
+      seed = (seed * 1664525 + 1013904223) % 4294967296;
+      return seed / 4294967296;
+    };
+
+    // Subtle aggregate grain & mineral mottling
+    for (let i = 0; i < 1800; i++) {
+      const gx = rand() * 256;
+      const gy = rand() * 256;
+      const sz = 1 + rand() * 3.5;
+      const light = rand() > 0.5;
+      ctx.fillStyle = light ? 'rgba(255,255,255,0.055)' : 'rgba(55,65,81,0.055)';
+      ctx.fillRect(gx, gy, sz, sz);
+    }
+
+    // Precast architectural concrete slab seams (4x4 grid)
+    const step = 64;
+    ctx.strokeStyle = 'rgba(71,85,105,0.22)';
+    ctx.lineWidth = 1.5;
+    for (let p = 0; p < 256; p += step) {
+      ctx.beginPath();
+      ctx.moveTo(p + 0.5, 0);
+      ctx.lineTo(p + 0.5, 256);
+      ctx.stroke();
+
+      ctx.beginPath();
+      ctx.moveTo(0, p + 0.5);
+      ctx.lineTo(256, p + 0.5);
+      ctx.stroke();
+
+      // Subtle bevel highlight adjacent to seam
+      ctx.fillStyle = 'rgba(255,255,255,0.12)';
+      ctx.fillRect(p + 1.5, 0, 1.5, 256);
+      ctx.fillRect(0, p + 1.5, 256, 1.5);
+    }
+
+    // Tiny slab tonal shift + subtle tie-rod holes
+    for (let ry = 0; ry < 4; ry++) {
+      for (let rx = 0; rx < 4; rx++) {
+        const shade = (rand() - 0.5) * 0.06;
+        ctx.fillStyle = shade > 0 ? `rgba(255,255,255,${shade})` : `rgba(30,41,59,${-shade})`;
+        ctx.fillRect(rx * step + 1, ry * step + 1, step - 2, step - 2);
+        ctx.fillStyle = 'rgba(71,85,105,0.28)';
+        const ox = rx * step;
+        const oy = ry * step;
+        ctx.fillRect(ox + 10, oy + 12, 2, 2);
+        ctx.fillRect(ox + step - 12, oy + 12, 2, 2);
+        ctx.fillRect(ox + 10, oy + step - 14, 2, 2);
+        ctx.fillRect(ox + step - 12, oy + step - 14, 2, 2);
+      }
+    }
+
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.RepeatWrapping;
+    tex.anisotropy = Math.min(4, aniso);
+    tex.needsUpdate = true;
+    return tex;
+  };
+
+  const createGrandstandCrowdTexture = (aniso: number, nightLit: boolean): THREE.CanvasTexture => {
+    const c = document.createElement('canvas');
+    c.width = 512;
+    c.height = 256;
+    const ctx = c.getContext('2d')!;
+
+    // Deep concrete seating bowl base
+    ctx.fillStyle = nightLit ? '#262d38' : '#313946';
+    ctx.fillRect(0, 0, 512, 256);
+
+    let seed = 8821;
+    const rand = () => {
+      seed = (seed * 1664525 + 1013904223) % 4294967296;
+      return seed / 4294967296;
+    };
+
+    // Sober realistic motorsport spectator clothing palette (no loud neon confetti)
+    const clothesPalette = [
+      '#1e293b', '#27303f', '#334155', '#475569', '#64748b',
+      '#e2e8f0', '#cbd5e1', '#d6d3d1',
+      '#7f1d1d', '#991b1b', '#b91c1c',
+      '#1e3a5f', '#1d4ed8', '#2c4a70',
+      '#14532d', '#3f4f3e', '#57534e', '#78350f', '#92400e',
+    ];
+    const seatEmptyPalette = ['#283240', '#2d3748', '#232c38', '#333e4f'];
+    const skinTones = ['#d8b498', '#c69c7c', '#b08262', '#8f6347', '#e0bfa6'];
+    const hairCaps = ['#1b1e24', '#2d2622', '#4a3728', '#334155', '#7f1d1d', '#e2e8f0', '#1e3a5f', '#57534e'];
+
+    const rows = 8;
+    const rowH = 256 / rows;
+    const seatsPerRow = 18;
+    const seatW = 512 / seatsPerRow;
+
+    for (let r = 0; r < rows; r++) {
+      const yTop = r * rowH;
+      const yBase = yTop + rowH;
+      // Subtle ambient occlusion darkening higher rows slightly
+      const rowDepthShade = 0.78 + (r / (rows - 1)) * 0.22;
+
+      // Concrete riser strip at front of each row + shadow crease under lip
+      ctx.fillStyle = nightLit ? '#39414f' : '#5f6a79';
+      ctx.fillRect(0, yBase - 4, 512, 4);
+      ctx.fillStyle = 'rgba(15,23,42,0.52)';
+      ctx.fillRect(0, yBase - 7, 512, 3);
+      // Subtle seat deck highlight
+      ctx.fillStyle = 'rgba(255,255,255,0.06)';
+      ctx.fillRect(0, yBase - 4, 512, 1);
+
+      for (let sIdx = 0; sIdx < seatsPerRow; sIdx++) {
+        const sx = sIdx * seatW;
+        const cx = sx + seatW * 0.5;
+        const gapOccupy = 0.16 + (r < 2 ? 0.08 : 0); // Natural empty seats scattered realistically
+
+        // Draw empty stadium seat back behind/always
+        ctx.fillStyle = seatEmptyPalette[Math.floor(rand() * seatEmptyPalette.length)];
+        ctx.fillRect(sx + 1.2, yTop + 6, seatW - 2.4, rowH - 13);
+        ctx.fillStyle = 'rgba(255,255,255,0.08)';
+        ctx.fillRect(sx + 1.8, yTop + 6.5, seatW - 3.6, 1.5);
+
+        if (rand() < gapOccupy) continue;
+
+        // Seated spectator torso / shoulders
+        const shirt = clothesPalette[Math.floor(rand() * clothesPalette.length)];
+        const jitterX = (rand() - 0.5) * 1.6;
+        const jitterY = (rand() - 0.5) * 2.2;
+        const torsoW = seatW * (0.72 + rand() * 0.16);
+        const torsoH = rowH * (0.50 + rand() * 0.12);
+        const tx = cx + jitterX;
+        const ty = yBase - 6 + jitterY;
+
+        ctx.fillStyle = shirt;
+        ctx.beginPath();
+        ctx.ellipse(tx, ty - torsoH * 0.42, torsoW * 0.5, torsoH * 0.58, 0, Math.PI, Math.PI * 2);
+        ctx.lineTo(tx + torsoW * 0.5, ty);
+        ctx.lineTo(tx - torsoW * 0.5, ty);
+        ctx.closePath();
+        ctx.fill();
+
+        // Subtle shoulder light/shadow modeling
+        ctx.fillStyle = 'rgba(0,0,0,0.22)';
+        ctx.fillRect(tx - torsoW * 0.48, ty - 3.5, torsoW * 0.96, 3.5);
+        ctx.fillStyle = nightLit ? 'rgba(226,232,240,0.22)' : 'rgba(255,255,255,0.14)';
+        ctx.beginPath();
+        ctx.ellipse(tx, ty - torsoH * 0.86, torsoW * 0.34, 1.8, 0, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Head
+        const headR = 3.4 + rand() * 0.7;
+        const headY = ty - torsoH * 0.96 - headR * 0.44;
+        ctx.fillStyle = skinTones[Math.floor(rand() * skinTones.length)];
+        ctx.beginPath();
+        ctx.arc(tx, headY, headR, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Hair / cap silhouette
+        ctx.fillStyle = hairCaps[Math.floor(rand() * hairCaps.length)];
+        ctx.beginPath();
+        ctx.arc(tx, headY - headR * 0.18, headR * 1.05, Math.PI * 0.95, Math.PI * 2.05);
+        ctx.fill();
+      }
+
+      // Soft row-to-row depth darkening band
+      if (rowDepthShade < 0.98) {
+        ctx.fillStyle = `rgba(10,15,26,${(1 - rowDepthShade) * 0.58})`;
+        ctx.fillRect(0, yTop, 512, rowH);
+      }
+    }
+
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.anisotropy = Math.min(4, aniso);
+    tex.needsUpdate = true;
+    return tex;
+  };
+
+  const createGrandstandFasciaTexture = (aniso: number): THREE.CanvasTexture => {
+    const c = document.createElement('canvas');
+    c.width = 512;
+    c.height = 64;
+    const ctx = c.getContext('2d')!;
+
+    // Deep graphite anodized fascia base
+    const grad = ctx.createLinearGradient(0, 0, 0, 64);
+    grad.addColorStop(0, '#1e2633');
+    grad.addColorStop(0.5, '#151b24');
+    grad.addColorStop(1, '#0f141c');
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, 512, 64);
+
+    // Top & bottom machined silver trim hairlines
+    ctx.fillStyle = 'rgba(226,232,240,0.45)';
+    ctx.fillRect(0, 0, 512, 2);
+    ctx.fillStyle = 'rgba(148,163,184,0.32)';
+    ctx.fillRect(0, 62, 512, 2);
+
+    // Sober modular panel seams + minimal architectural motorsport signage blocks
+    const panels = 4;
+    const pw = 512 / panels;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    const labels = ['GRANDSTAND', 'CIRCUIT GP', 'SECTOR', 'PADDOCK'];
+
+    for (let i = 0; i < panels; i++) {
+      const x0 = i * pw;
+      ctx.fillStyle = 'rgba(255,255,255,0.08)';
+      ctx.fillRect(x0, 2, 1.5, 60);
+
+      // Subtle slanted chevron motif on left edge of panel
+      ctx.fillStyle = 'rgba(226,232,240,0.20)';
+      ctx.beginPath();
+      ctx.moveTo(x0 + 8, 52);
+      ctx.lineTo(x0 + 18, 12);
+      ctx.lineTo(x0 + 25, 12);
+      ctx.lineTo(x0 + 15, 52);
+      ctx.closePath();
+      ctx.fill();
+
+      ctx.fillStyle = 'rgba(203,213,225,0.78)';
+      ctx.font = '700 13px "Inter", system-ui, sans-serif';
+      ctx.fillText(labels[i % labels.length], x0 + pw * 0.56, 33);
+    }
+
+    const tex = new THREE.CanvasTexture(c);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.wrapS = THREE.RepeatWrapping;
+    tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.anisotropy = Math.min(4, aniso);
+    tex.needsUpdate = true;
+    return tex;
+  };
+
+  const gsConcreteTex = createGrandstandConcreteTexture(maxAnisotropy);
+  const gsCrowdTex = createGrandstandCrowdTexture(maxAnisotropy, isNightLit);
+  const gsFasciaTex = createGrandstandFasciaTexture(maxAnisotropy);
 
   const unitBoxBase = new THREE.BoxGeometry(1, 1, 1);
   const unitBoxGeo = unitBoxBase.toNonIndexed();
   unitBoxBase.dispose();
   const unitBoxPosAttr = unitBoxGeo.attributes.position;
   const unitBoxNormAttr = unitBoxGeo.attributes.normal;
+  const unitBoxUvAttr = unitBoxGeo.attributes.uv;
   const unitVertCount = unitBoxPosAttr.count;
 
-  const gsPositions: number[] = [];
-  const gsNormals: number[] = [];
-  const gsColors: number[] = [];
-  const gsSpecMatrices: number[] = [];
-  const gsSpecColors: number[] = [];
+  interface StandBuffer {
+    pos: number[];
+    norm: number[];
+    uv: number[];
+    col: number[];
+  }
+  const makeStandBuffer = (): StandBuffer => ({ pos: [], norm: [], uv: [], col: [] });
+  const concBuf = makeStandBuffer();
+  const steelBuf = makeStandBuffer();
+  const crowdBuf = makeStandBuffer();
+  const fasciaBuf = makeStandBuffer();
 
   const _gsPos = new THREE.Vector3();
   const _gsNorm = new THREE.Vector3();
@@ -9431,8 +10068,16 @@ export function buildCircuitTrack(
   const _gsWorldMat = new THREE.Matrix4();
   const _gsNormMat = new THREE.Matrix3();
   const _gsCol = new THREE.Color();
+  const _q0 = new THREE.Vector3();
+  const _q1 = new THREE.Vector3();
+  const _q2 = new THREE.Vector3();
+  const _q3 = new THREE.Vector3();
+  const _qE1 = new THREE.Vector3();
+  const _qE2 = new THREE.Vector3();
+  const _qN = new THREE.Vector3();
 
   const pushStandBox = (
+    buf: StandBuffer,
     basis: THREE.Matrix4,
     lx: number,
     ly: number,
@@ -9441,7 +10086,8 @@ export function buildCircuitTrack(
     h: number,
     d: number,
     hexColor: number,
-    rz = 0
+    rz = 0,
+    uvMeters = 8
   ) => {
     _gsPos.set(lx, ly, lz);
     _gsEuler.set(0, 0, rz);
@@ -9452,21 +10098,96 @@ export function buildCircuitTrack(
     _gsNormMat.getNormalMatrix(_gsWorldMat);
     _gsCol.setHex(hexColor);
 
+    const invUv = uvMeters > 0 ? 1 / uvMeters : 0;
     for (let v = 0; v < unitVertCount; v++) {
+      const lnx = unitBoxNormAttr.getX(v);
+      const lny = unitBoxNormAttr.getY(v);
+      const uRaw = unitBoxUvAttr.getX(v);
+      const vRaw = unitBoxUvAttr.getY(v);
+      let u = uRaw;
+      let vv = vRaw;
+      if (invUv > 0) {
+        if (Math.abs(lnx) > 0.5) {
+          u = uRaw * d * invUv;
+          vv = vRaw * h * invUv;
+        } else if (Math.abs(lny) > 0.5) {
+          u = uRaw * w * invUv;
+          vv = vRaw * d * invUv;
+        } else {
+          u = uRaw * w * invUv;
+          vv = vRaw * h * invUv;
+        }
+      }
+
       _gsPos.fromBufferAttribute(unitBoxPosAttr, v).applyMatrix4(_gsWorldMat);
       _gsNorm.fromBufferAttribute(unitBoxNormAttr, v).applyMatrix3(_gsNormMat).normalize();
-      gsPositions.push(_gsPos.x, _gsPos.y, _gsPos.z);
-      gsNormals.push(_gsNorm.x, _gsNorm.y, _gsNorm.z);
-      gsColors.push(_gsCol.r, _gsCol.g, _gsCol.b);
+      buf.pos.push(_gsPos.x, _gsPos.y, _gsPos.z);
+      buf.norm.push(_gsNorm.x, _gsNorm.y, _gsNorm.z);
+      buf.uv.push(u, vv);
+      buf.col.push(_gsCol.r, _gsCol.g, _gsCol.b);
     }
   };
 
-  let gsSeed = 1337;
-  const gsRand = () => {
-    gsSeed = (gsSeed * 1664525 + 1013904223) % 4294967296;
-    return gsSeed / 4294967296;
+  const pushStandQuad = (
+    buf: StandBuffer,
+    basis: THREE.Matrix4,
+    x0: number, y0: number, z0: number,
+    x1: number, y1: number, z1: number,
+    x2: number, y2: number, z2: number,
+    x3: number, y3: number, z3: number,
+    u0: number, v0: number,
+    u1: number, v1: number,
+    hexColor: number
+  ) => {
+    _q0.set(x0, y0, z0).applyMatrix4(basis);
+    _q1.set(x1, y1, z1).applyMatrix4(basis);
+    _q2.set(x2, y2, z2).applyMatrix4(basis);
+    _q3.set(x3, y3, z3).applyMatrix4(basis);
+    _qE1.subVectors(_q1, _q0);
+    _qE2.subVectors(_q2, _q0);
+    _qN.crossVectors(_qE1, _qE2).normalize();
+    _gsCol.setHex(hexColor);
+
+    const pushV = (p: THREE.Vector3, u: number, v: number) => {
+      buf.pos.push(p.x, p.y, p.z);
+      buf.norm.push(_qN.x, _qN.y, _qN.z);
+      buf.uv.push(u, v);
+      buf.col.push(_gsCol.r, _gsCol.g, _gsCol.b);
+    };
+    pushV(_q0, u0, v0);
+    pushV(_q1, u1, v0);
+    pushV(_q2, u1, v1);
+    pushV(_q0, u0, v0);
+    pushV(_q2, u1, v1);
+    pushV(_q3, u0, v1);
   };
-  const crowdPalette = [0xdc2626, 0xeab308, 0x2563eb, 0x16a34a, 0xd8dee6, 0xea580c, 0xc8d1dc];
+
+  const pushThinBeam = (
+    buf: StandBuffer,
+    basis: THREE.Matrix4,
+    x0: number, y0: number, z0: number,
+    x1: number, y1: number, z1: number,
+    thicknessY: number,
+    thicknessZ: number,
+    hexColor: number
+  ) => {
+    const dx = x1 - x0;
+    const dy = y1 - y0;
+    const len = Math.hypot(dx, dy);
+    if (len < 0.01) return;
+    const angle = Math.atan2(dy, dx);
+    pushStandBox(buf, basis, (x0 + x1) * 0.5, (y0 + y1) * 0.5, (z0 + z1) * 0.5, len, thicknessY, thicknessZ, hexColor, angle, 0);
+  };
+
+  const buildStandGeometry = (buf: StandBuffer): THREE.BufferGeometry => {
+    const geo = new THREE.BufferGeometry();
+    geo.setAttribute('position', new THREE.Float32BufferAttribute(buf.pos, 3));
+    geo.setAttribute('normal', new THREE.Float32BufferAttribute(buf.norm, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(buf.uv, 2));
+    geo.setAttribute('color', new THREE.Float32BufferAttribute(buf.col, 3));
+    geo.computeBoundingSphere();
+    return geo;
+  };
 
   const appendGrandstand = (opts: GrandstandConfig) => {
     const { tFrac, lateralDist, length, doubleDeck, roofless, accentHex } = opts;
@@ -9485,7 +10206,6 @@ export function buildCircuitTrack(
     const basis = new THREE.Matrix4().makeBasis(xAxis, yAxis, zAxis);
     basis.setPosition(wx, wy, wz);
 
-    // Register multiple clearance anchor points along stand span so alpine pines stay outside footprint
     for (const frac of [-0.38, 0, 0.38]) {
       grandstandSpots.push({
         x: wx + zAxis.x * (length * frac) + xAxis.x * 2.5,
@@ -9493,240 +10213,389 @@ export function buildCircuitTrack(
       });
     }
 
-    // Clean balanced light gray with crisp tonal depth across steps, trusses & roof soffits (never pale/burnt)
-    const WHITE_MAIN = 0xa9b3c0;
-    const WHITE_STEP = 0x919cab;
-    const STEEL_LIGHT = 0x707b8a;
-    const ROOF_SOFFIT = 0x5d6775;
+    // Refined architectural concrete & brushed steel palette
+    const CONC_MAIN = 0xbac2cd;
+    const CONC_STEP = 0x9aa4b2;
+    const CONC_DARK = 0x707b8a;
+    const CONC_PORTAL = 0x202733;
+    const ROOF_CLAD = 0xc5ccd6;
+    const ROOF_SOFFIT = 0x525c6b;
+    const STEEL_FRAME = 0x454f5e;
+    const STEEL_DARK = 0x2e3643;
+    const RAIL_METAL = 0x2a313d;
 
     const halfL = length * 0.5;
-    const bayCount = Math.max(4, Math.round(length / 14));
+    const innerHalfL = halfL - 0.68;
+    const bayCount = Math.max(4, Math.round(length / 13.5));
     const bayStep = (length - 2.4) / bayCount;
     const aisleZList: number[] = [];
     for (let b = 1; b < bayCount; b++) {
       aisleZList.push(-halfL + 1.2 + b * bayStep);
     }
 
-    const pushSeatTier = (tx: number, riserTopY: number, riserH: number, tierDepth: number, seatColor: number) => {
-      pushStandBox(basis, tx, riserTopY - riserH * 0.5, 0, tierDepth, riserH, length - 1.0, WHITE_STEP);
-      pushStandBox(basis, tx + 0.04, riserTopY + 0.09, 0, tierDepth - 0.22, 0.18, length - 1.4, seatColor);
-      for (const az of aisleZList) {
-        pushStandBox(basis, tx - 0.02, riserTopY + 0.12, az, tierDepth + 0.04, 0.22, 1.15, WHITE_MAIN);
+    // Build contiguous horizontal Z-spans between stair aisles so crowd textures never clip through stairs
+    const seatSpans: Array<[number, number]> = [];
+    const aisleHalfW = 0.62;
+    let cursorZ = -innerHalfL;
+    for (const az of aisleZList) {
+      const spanEnd = az - aisleHalfW;
+      if (spanEnd - cursorZ > 0.35) seatSpans.push([cursorZ, spanEnd]);
+      cursorZ = az + aisleHalfW;
+    }
+    if (innerHalfL - cursorZ > 0.35) seatSpans.push([cursorZ, innerHalfL]);
+
+    const pushSafetyRailing = (rx: number, ryBase: number, zStart: number, zEnd: number, railH = 0.96, postSpacing = 3.2) => {
+      const rLen = zEnd - zStart;
+      if (rLen < 0.4) return;
+      const rMid = (zStart + zEnd) * 0.5;
+      // Top handrail + mid guard rail
+      pushStandBox(steelBuf, basis, rx, ryBase + railH, rMid, 0.08, 0.07, rLen, RAIL_METAL, 0, 0);
+      pushStandBox(steelBuf, basis, rx, ryBase + railH * 0.54, rMid, 0.05, 0.045, rLen, STEEL_FRAME, 0, 0);
+      const posts = Math.max(2, Math.round(rLen / postSpacing));
+      for (let p = 0; p <= posts; p++) {
+        const pz = zStart + (p / posts) * rLen;
+        pushStandBox(steelBuf, basis, rx, ryBase + railH * 0.5, pz, 0.06, railH, 0.06, STEEL_DARK, 0, 0);
+      }
+    };
+
+    const pushDeckSeating = (
+      xStart: number,
+      yStart: number,
+      tierCount: number,
+      stepX: number,
+      stepY: number,
+      shadedByCanopy: boolean
+    ) => {
+      const xEnd = xStart + tierCount * stepX;
+      const yEnd = yStart + tierCount * stepY;
+
+      for (let t = 0; t < tierCount; t++) {
+        const tx = xStart + t * stepX;
+        const txNext = tx + stepX;
+        const ty = yStart + t * stepY;
+        const tyBot = ty - stepY;
+
+        // Concrete structural riser + overhanging step nosing
+        pushStandBox(concBuf, basis, tx + stepX * 0.5, ty - stepY * 0.5, 0, stepX, stepY, length - 1.0, CONC_STEP, 0, 8);
+        pushStandBox(concBuf, basis, tx + 0.03, ty + 0.03, 0, 0.14, 0.08, length - 1.0, CONC_MAIN, 0, 8);
+
+        // Realistic textured crowd seating bands split cleanly around stair aisles (1:1 row mapping prevents slicing)
+        const rowIdx = t % 8;
+        const v0 = rowIdx / 8 + 0.004;
+        const v1 = (rowIdx + 1) / 8 - 0.004;
+        // Bake subtle canopy shadow gradient toward upper rows so overhangs read crisply on mobile too
+        const crowdTint = shadedByCanopy
+          ? (t >= tierCount - 2 ? 0x9aa4b4 : t >= tierCount - 3 ? 0xb8c0cc : 0xdde2e8)
+          : 0xe6eaf0;
+
+        for (const [za, zb] of seatSpans) {
+          const u0 = (za + halfL) / 10.5;
+          const u1 = (zb + halfL) / 10.5;
+          pushStandQuad(
+            crowdBuf,
+            basis,
+            tx + 0.08, ty + 0.06, za,
+            tx + 0.08, ty + 0.06, zb,
+            txNext - 0.02, ty + stepY * 0.92, zb,
+            txNext - 0.02, ty + stepY * 0.92, za,
+            u0, v0, u1, v1,
+            crowdTint
+          );
+        }
+
+        // Real concrete stairway treads inside each aisle cutout
+        for (const az of aisleZList) {
+          // Two intermediate stair treads per seating tier
+          pushStandBox(concBuf, basis, tx + stepX * 0.25, tyBot + stepY * 0.58, az, stepX * 0.54, stepY * 0.36, aisleHalfW * 2.0, CONC_MAIN, 0, 4);
+          pushStandBox(concBuf, basis, tx + stepX * 0.75, ty + 0.08, az, stepX * 0.54, stepY * 0.36, aisleHalfW * 2.0, CONC_MAIN, 0, 4);
+        }
       }
 
-      // Distribute low-poly spectators cleanly between stairways (kept lean on mobile & roofless additions)
-      const densityPerM = roofless
-        ? isMobileTrackPerf ? 0.32 : 0.42
-        : isPaulRicard
-          ? 0.32
-          : isPortimao || isIstanbul || isAbuDhabi
-            ? 0.38
-            : isSingapore
-              ? 0.40
-              : isMobileTrackPerf
-                ? 0.48
-                : 0.62;
-      const count = Math.floor(length * densityPerM);
-      for (let i = 0; i < count; i++) {
-        if (gsRand() < 0.14) continue;
-        const zOff = ((i + 0.5) / count - 0.5) * (length - 3.0);
-        let onAisle = false;
-        for (const az of aisleZList) {
-          if (Math.abs(zOff - az) < 0.85) {
-            onAisle = true;
-            break;
-          }
-        }
-        if (onAisle) continue;
+      // Centered steel safety handrails running cleanly up each stairway
+      for (const az of aisleZList) {
+        pushThinBeam(steelBuf, basis, xStart + 0.15, yStart + 0.96, az, xEnd - 0.1, yEnd + 0.88, az, 0.055, 0.055, RAIL_METAL);
+        pushStandBox(steelBuf, basis, xStart + 0.2, yStart + 0.48, az, 0.05, 0.96, 0.05, STEEL_DARK, 0, 0);
+        pushStandBox(steelBuf, basis, xEnd - 0.2, yEnd + 0.44, az, 0.05, 0.88, 0.05, STEEL_DARK, 0, 0);
+      }
+    };
 
-        const jitterX = (gsRand() - 0.5) * 0.22;
-        const jitterZ = (gsRand() - 0.5) * 0.28;
-        const hScale = 0.82 + gsRand() * 0.34;
-        _gsPos.set(tx + jitterX, riserTopY + 0.18 + 0.36 * hScale, zOff + jitterZ);
-        _gsEuler.set(0, (gsRand() - 0.5) * 0.25, 0);
-        _gsQuat.setFromEuler(_gsEuler);
-        _gsScale.set(1, hScale, 1);
-        _gsLocalMat.compose(_gsPos, _gsQuat, _gsScale);
-        _gsWorldMat.multiplyMatrices(basis, _gsLocalMat);
-        const me = _gsWorldMat.elements;
-        for (let m = 0; m < 16; m++) gsSpecMatrices.push(me[m]);
-        gsSpecColors.push(crowdPalette[Math.floor(gsRand() * crowdPalette.length)]);
+    const pushFasciaBand = (fx: number, fy: number, fh: number, fLen: number, rz = 0, useAccent = false) => {
+      const hHalf = fh * 0.5;
+      const zHalf = fLen * 0.5;
+      if (useAccent) {
+        pushStandBox(steelBuf, basis, fx, fy, 0, 0.08, fh, fLen, accentHex, rz, 0);
+      } else {
+        const uRepeat = Math.max(1, Math.round(fLen / 18));
+        pushStandQuad(
+          fasciaBuf, basis,
+          fx, fy - hHalf, -zHalf,
+          fx, fy - hHalf, zHalf,
+          fx, fy + hHalf, zHalf,
+          fx, fy + hHalf, -zHalf,
+          0, 0, uRepeat, 1,
+          0xffffff
+        );
       }
     };
 
     if (doubleDeck) {
-      // Grounded white podium plinth (deep foundation -2.4..+1.8 eliminates slope gaps)
-      pushStandBox(basis, 1.0, -0.3, 0, 14.8, 4.2, length, WHITE_MAIN);
-      // Track-facing lower parapet + accent band + top rail
-      pushStandBox(basis, -6.15, 2.25, 0, 0.45, 0.9, length, WHITE_MAIN);
-      pushStandBox(basis, -6.38, 2.28, 0, 0.08, 0.34, length - 0.2, accentHex);
-      pushStandBox(basis, -6.15, 2.78, 0, 0.16, 0.14, length, WHITE_MAIN);
+      // Grounded concrete podium plinth (-2.4..+1.82) with crisp drip coping
+      pushStandBox(concBuf, basis, 1.0, -0.29, 0, 14.8, 4.22, length, CONC_MAIN, 0, 8);
+      pushStandBox(concBuf, basis, -6.32, 1.84, 0, 0.36, 0.18, length + 0.16, CONC_DARK, 0, 8);
 
-      // Lower Bowl: 5 stepped tiers
-      const lowerTiers = 5;
-      for (let t = 0; t < lowerTiers; t++) {
-        const tx = -4.95 + t * 1.42;
-        const topY = 2.45 + t * 0.72;
-        const bandHex = t % 2 === 0 ? WHITE_MAIN : WHITE_STEP;
-        pushSeatTier(tx, topY, 0.72 + t * 0.06, 1.46, bandHex);
+      // Front lower parapet wall + sober signage fascia + accent hairline + steel perimeter railing
+      pushStandBox(concBuf, basis, -6.15, 2.26, 0, 0.42, 0.72, length, CONC_MAIN, 0, 8);
+      pushFasciaBand(-6.40, 2.26, 0.62, length - 0.3, 0, false);
+      pushStandBox(steelBuf, basis, -6.41, 1.92, 0, 0.05, 0.10, length - 0.2, accentHex, 0, 0);
+      pushSafetyRailing(-6.12, 2.62, -halfL + 0.3, halfL - 0.3, 0.68, 3.2);
+
+      // Lower Bowl: 5 concrete stepped tiers with crowd texture & aisles
+      const lowerStart = -5.65;
+      pushDeckSeating(lowerStart, 2.42, 5, 1.44, 0.72, true);
+
+      // Concourse recessed rear wall with dark entry portals & structural H-columns
+      pushStandBox(concBuf, basis, 7.65, 7.6, 0, 0.65, 11.6, length - 0.2, CONC_MAIN, 0, 8);
+      for (const az of aisleZList) {
+        // Dark concourse entry vomitory portals behind each lower-bowl aisle
+        pushStandBox(concBuf, basis, 7.28, 4.1, az, 0.14, 2.5, 2.0, CONC_PORTAL, 0, 0);
+        pushStandBox(concBuf, basis, 7.26, 9.6, az, 0.14, 2.3, 2.0, CONC_PORTAL, 0, 0);
       }
+      // Subtle recessed shaded under-deck concourse shadow band
+      pushStandBox(concBuf, basis, 2.1, 4.6, 0, 1.1, 4.6, length - 0.8, CONC_DARK, 0, 8);
 
-      // Concourse back wall behind lower bowl + structural columns supporting upper deck & roof
-      pushStandBox(basis, 7.65, 7.6, 0, 0.65, 11.6, length - 0.2, WHITE_MAIN);
-      pushStandBox(basis, 1.8, 4.8, 0, 1.2, 5.2, length - 0.8, STEEL_LIGHT);
-
-      const colCount = Math.max(5, Math.round(length / 16));
+      const colCount = Math.max(5, Math.round(length / 15));
       for (let c = 0; c <= colCount; c++) {
         const cz = -halfL + 1.2 + (c / colCount) * (length - 2.4);
-        // Rear full-height column + upper deck support beam + angled canopy truss
-        pushStandBox(basis, 7.95, 8.2, cz, 0.58, 12.8, 0.62, STEEL_LIGHT);
-        pushStandBox(basis, 1.65, 7.05, cz, 8.4, 0.48, 0.44, STEEL_LIGHT);
-        pushStandBox(basis, 1.15, 14.75, cz, 13.8, 0.42, 0.42, STEEL_LIGHT, -0.12);
+        // Rear steel column + base flange + upper-deck cantilever girder
+        pushStandBox(steelBuf, basis, 8.05, 8.2, cz, 0.50, 13.0, 0.52, STEEL_FRAME, 0, 0);
+        pushStandBox(steelBuf, basis, 8.05, 1.9, cz, 0.82, 0.34, 0.82, STEEL_DARK, 0, 0);
+        pushStandBox(steelBuf, basis, 2.0, 7.02, cz, 9.2, 0.44, 0.38, STEEL_FRAME, 0, 0);
+        // Angled partial cantilevered canopy truss + diagonal steel tension stay rod
+        pushThinBeam(steelBuf, basis, -3.25, 15.62, cz, 8.35, 14.22, cz, 0.36, 0.32, STEEL_FRAME);
+        pushThinBeam(steelBuf, basis, -0.6, 15.32, cz, 7.85, 11.4, cz, 0.14, 0.14, STEEL_DARK);
+        // Rear mast stub anchoring upper tie cable
+        pushStandBox(steelBuf, basis, 8.05, 15.4, cz, 0.28, 2.2, 0.28, STEEL_DARK, 0, 0);
+        pushThinBeam(steelBuf, basis, -2.6, 15.72, cz, 8.05, 16.4, cz, 0.08, 0.08, RAIL_METAL);
       }
 
-      // Cantilevered Upper Deck Front Fascia Ribbon & Safety Parapet (signature double-deck silhouette)
-      pushStandBox(basis, -2.55, 7.15, 0, 0.55, 1.12, length + 0.4, WHITE_MAIN);
-      pushStandBox(basis, -2.84, 7.18, 0, 0.08, 0.42, length + 0.4, accentHex);
-      pushStandBox(basis, -2.55, 7.82, 0, 0.16, 0.16, length + 0.2, WHITE_MAIN);
-      // Upper deck structural underside slab
-      pushStandBox(basis, 2.3, 6.85, 0, 9.6, 0.55, length, WHITE_STEP);
+      // Cantilevered Upper Deck structural underside slab + front signage fascia + glass/steel balustrade
+      pushStandBox(concBuf, basis, 2.3, 6.84, 0, 9.6, 0.56, length, CONC_STEP, 0, 8);
+      pushStandBox(concBuf, basis, -2.55, 7.18, 0, 0.52, 0.96, length + 0.3, CONC_MAIN, 0, 8);
+      pushFasciaBand(-2.85, 7.20, 0.78, length + 0.2, 0, false);
+      pushStandBox(steelBuf, basis, -2.86, 6.76, 0, 0.06, 0.12, length + 0.2, accentHex, 0, 0);
+      pushSafetyRailing(-2.52, 7.66, -halfL, halfL, 0.86, 2.8);
 
-      // Upper Deck: 5 elevated stepped tiers
-      const upperTiers = 5;
-      for (let t = 0; t < upperTiers; t++) {
-        const tx = -1.45 + t * 1.52;
-        const topY = 7.85 + t * 0.84;
-        const bandHex = t % 2 === 0 ? WHITE_MAIN : WHITE_STEP;
-        pushSeatTier(tx, topY, 0.84 + t * 0.06, 1.56, bandHex);
+      // Upper Deck: 5 elevated concrete tiers with crowd texture & aisles
+      pushDeckSeating(-2.15, 7.85, 5, 1.56, 0.82, true);
+
+      // Clean architectural side cheek panels (sloped monoliths framed by steel pilasters — no chunky stairs!)
+      for (const endSign of [-1, 1]) {
+        const zFace = endSign * halfL;
+        const zIn = endSign * (halfL - 0.62);
+        const zMid = (zFace + zIn) * 0.5;
+        pushStandBox(concBuf, basis, 1.2, 8.0, zMid, 12.6, 12.4, 0.62, CONC_MAIN, 0, 8);
+        // Clean outer architectural inset panel
+        const zPanel = endSign * (halfL + 0.03);
+        const zPil = endSign * (halfL + 0.04);
+        pushStandBox(concBuf, basis, 2.2, 8.2, zPanel, 9.2, 9.4, 0.06, CONC_STEP, 0, 8);
+        // Slim vertical steel pilasters framing the side wall
+        pushStandBox(steelBuf, basis, -4.95, 8.0, zPil, 0.32, 12.6, 0.12, STEEL_FRAME, 0, 0);
+        pushStandBox(steelBuf, basis, 2.4, 8.0, zPil, 0.22, 12.6, 0.10, STEEL_DARK, 0, 0);
+        pushStandBox(steelBuf, basis, 7.35, 8.0, zPil, 0.32, 12.6, 0.12, STEEL_FRAME, 0, 0);
+        // Sloped side fascia edge cap matching canopy pitch
+        pushThinBeam(steelBuf, basis, -3.45, 15.86, zMid, 8.45, 14.42, zMid, 0.28, 0.72, STEEL_DARK);
       }
 
-      // Enclosed stepped architectural side wing walls (close off both ends cleanly)
-      for (const sideSign of [-1, 1]) {
-        const sz = sideSign * (halfL - 0.34);
-        pushStandBox(basis, -1.9, 3.8, sz, 8.4, 4.0, 0.65, WHITE_MAIN);
-        pushStandBox(basis, 3.6, 8.4, sz, 8.8, 11.4, 0.65, WHITE_MAIN);
-        pushStandBox(basis, 1.0, 14.2, sz, 14.4, 0.28, 0.72, WHITE_MAIN, -0.12);
+      // Partial cantilevered canopy roof (covers back ~85% of upper deck so front catches sun and casts a crisp diagonal shadow!)
+      pushStandBox(concBuf, basis, 2.55, 15.16, 0, 11.8, 0.30, length + 1.4, ROOF_CLAD, -0.12, 8);
+      pushStandBox(concBuf, basis, 2.55, 14.95, 0, 11.4, 0.14, length + 1.1, ROOF_SOFFIT, -0.12, 0);
+      // Canopy purlins running along stand length
+      for (const px of [-2.4, 0.2, 2.8, 5.4]) {
+        const py = 14.92 + (2.55 - px) * 0.12;
+        pushStandBox(steelBuf, basis, px, py, 0, 0.18, 0.18, length + 0.8, STEEL_DARK, -0.12, 0);
       }
-
-      // Sweeping cantilevered canopy roof + soffit + crisp front accent fascia
-      pushStandBox(basis, 1.15, 15.18, 0, 14.9, 0.34, length + 1.8, WHITE_MAIN, -0.12);
-      pushStandBox(basis, 1.15, 14.96, 0, 14.5, 0.16, length + 1.4, ROOF_SOFFIT, -0.12);
-      pushStandBox(basis, -6.18, 16.06, 0, 0.22, 0.56, length + 1.9, accentHex, -0.12);
-      pushStandBox(basis, -6.26, 16.26, 0, 0.12, 0.16, length + 1.95, WHITE_MAIN, -0.12);
+      // Crisp thin front rain gutter / fascia lip + subtle circuit accent stripe
+      pushStandBox(steelBuf, basis, -3.32, 15.86, 0, 0.20, 0.44, length + 1.48, STEEL_DARK, -0.12, 0);
+      pushStandBox(steelBuf, basis, -3.42, 15.88, 0, 0.06, 0.18, length + 1.50, accentHex, -0.12, 0);
+      if (isNightLit) {
+        pushStandBox(steelBuf, basis, -2.55, 14.84, 0, 0.22, 0.08, length - 0.6, 0xe8edf5, -0.12, 0);
+      }
     } else if (roofless) {
-      // Open-air roofless single-tier grandstand sharing exact unified white tone
-      pushStandBox(basis, 0.1, -0.3, 0, 12.6, 4.2, length, WHITE_MAIN);
-      pushStandBox(basis, -5.95, 2.22, 0, 0.42, 0.86, length, WHITE_MAIN);
-      pushStandBox(basis, -6.16, 2.24, 0, 0.08, 0.32, length - 0.2, accentHex);
-      pushStandBox(basis, -5.95, 2.74, 0, 0.14, 0.12, length, WHITE_MAIN);
+      // Open-air roofless single-tier architectural grandstand
+      pushStandBox(concBuf, basis, 0.1, -0.29, 0, 12.6, 4.22, length, CONC_MAIN, 0, 8);
+      pushStandBox(concBuf, basis, -6.12, 1.84, 0, 0.34, 0.16, length + 0.14, CONC_DARK, 0, 8);
 
-      const tiers = 6;
-      for (let t = 0; t < tiers; t++) {
-        const tx = -4.75 + t * 1.44;
-        const topY = 2.42 + t * 0.72;
-        const bandHex = t % 2 === 0 ? WHITE_MAIN : WHITE_STEP;
-        pushSeatTier(tx, topY, 0.72 + t * 0.05, 1.48, bandHex);
+      pushStandBox(concBuf, basis, -5.95, 2.22, 0, 0.40, 0.68, length, CONC_MAIN, 0, 8);
+      pushFasciaBand(-6.19, 2.22, 0.58, length - 0.3, 0, false);
+      pushStandBox(steelBuf, basis, -6.20, 1.90, 0, 0.05, 0.09, length - 0.2, accentHex, 0, 0);
+      pushSafetyRailing(-5.94, 2.56, -halfL + 0.3, halfL - 0.3, 0.64, 3.2);
+
+      pushDeckSeating(-5.42, 2.40, 6, 1.48, 0.72, false);
+
+      // Clean rear wall with coping cap, dark vomitories & steel safety balustrade
+      pushStandBox(concBuf, basis, 4.95, 4.55, 0, 0.58, 5.5, length - 0.2, CONC_MAIN, 0, 8);
+      pushStandBox(concBuf, basis, 4.95, 7.38, 0, 0.74, 0.22, length, CONC_DARK, 0, 8);
+      pushSafetyRailing(4.95, 7.49, -halfL + 0.4, halfL - 0.4, 0.88, 3.0);
+      for (const az of aisleZList) {
+        pushStandBox(concBuf, basis, 4.62, 5.1, az, 0.12, 2.0, 1.8, CONC_PORTAL, 0, 0);
       }
 
-      // Clean rear containment wall & coping rail (open to sky — no roof or trusses)
-      pushStandBox(basis, 4.95, 4.7, 0, 0.58, 5.8, length - 0.2, WHITE_MAIN);
-      pushStandBox(basis, 4.95, 7.68, 0, 0.74, 0.22, length, WHITE_MAIN);
-      pushStandBox(basis, 4.63, 7.22, 0, 0.08, 0.28, length - 0.2, accentHex);
-
-      // Stepped open-air white side cheek walls framing the bleachers cleanly
-      for (const sideSign of [-1, 1]) {
-        const sz = sideSign * (halfL - 0.32);
-        pushStandBox(basis, -1.75, 3.3, sz, 7.8, 3.0, 0.6, WHITE_MAIN);
-        pushStandBox(basis, 2.85, 4.7, sz, 4.8, 5.8, 0.6, WHITE_MAIN);
+      // Clean sloped solid architectural side cheek walls framed with slim steel caps
+      for (const endSign of [-1, 1]) {
+        const zOuter = endSign * halfL;
+        const zInner = endSign * (halfL - 0.60);
+        const zMid = (zOuter + zInner) * 0.5;
+        const zPil = endSign * (halfL + 0.02);
+        // Outer and inner sloped trapezoid faces (right-handed outward normals)
+        if (endSign > 0) {
+          pushStandQuad(concBuf, basis, -5.9, 1.8, zOuter, 4.9, 1.8, zOuter, 4.9, 7.4, zOuter, -5.9, 2.8, zOuter, 0, 0, 1.35, 0.7, CONC_MAIN);
+          pushStandQuad(concBuf, basis, 4.9, 1.8, zInner, -5.9, 1.8, zInner, -5.9, 2.8, zInner, 4.9, 7.4, zInner, 0, 0, 1.35, 0.7, CONC_STEP);
+        } else {
+          pushStandQuad(concBuf, basis, 4.9, 1.8, zOuter, -5.9, 1.8, zOuter, -5.9, 2.8, zOuter, 4.9, 7.4, zOuter, 0, 0, 1.35, 0.7, CONC_MAIN);
+          pushStandQuad(concBuf, basis, -5.9, 1.8, zInner, 4.9, 1.8, zInner, 4.9, 7.4, zInner, -5.9, 2.8, zInner, 0, 0, 1.35, 0.7, CONC_STEP);
+        }
+        // Front vertical cheek cap closing the leading edge
+        pushStandBox(concBuf, basis, -5.9, 2.3, zMid, 0.16, 1.0, 0.60, CONC_MAIN, 0, 8);
+        // Top sloped steel coping cap bridging zOuter and zInner seamlessly
+        pushThinBeam(steelBuf, basis, -5.94, 2.86, zMid, 4.96, 7.44, zMid, 0.24, 0.66, STEEL_DARK);
+        pushStandBox(steelBuf, basis, 4.95, 4.6, zPil, 0.28, 5.6, 0.10, STEEL_FRAME, 0, 0);
       }
     } else {
-      // Single-tier architectural corner grandstand (roofed)
-      pushStandBox(basis, 0.1, -0.3, 0, 12.6, 4.2, length, WHITE_MAIN);
-      pushStandBox(basis, -5.95, 2.22, 0, 0.42, 0.86, length, WHITE_MAIN);
-      pushStandBox(basis, -6.16, 2.24, 0, 0.08, 0.32, length - 0.2, accentHex);
-      pushStandBox(basis, -5.95, 2.74, 0, 0.14, 0.12, length, WHITE_MAIN);
+      // Single-tier architectural corner grandstand with partial cantilevered canopy
+      pushStandBox(concBuf, basis, 0.1, -0.29, 0, 12.6, 4.22, length, CONC_MAIN, 0, 8);
+      pushStandBox(concBuf, basis, -6.12, 1.84, 0, 0.34, 0.16, length + 0.14, CONC_DARK, 0, 8);
 
-      const tiers = 6;
-      for (let t = 0; t < tiers; t++) {
-        const tx = -4.75 + t * 1.44;
-        const topY = 2.42 + t * 0.72;
-        const bandHex = t % 2 === 0 ? WHITE_MAIN : WHITE_STEP;
-        pushSeatTier(tx, topY, 0.72 + t * 0.05, 1.48, bandHex);
+      pushStandBox(concBuf, basis, -5.95, 2.22, 0, 0.40, 0.68, length, CONC_MAIN, 0, 8);
+      pushFasciaBand(-6.19, 2.22, 0.58, length - 0.3, 0, false);
+      pushStandBox(steelBuf, basis, -6.20, 1.90, 0, 0.05, 0.09, length - 0.2, accentHex, 0, 0);
+      pushSafetyRailing(-5.94, 2.56, -halfL + 0.3, halfL - 0.3, 0.64, 3.2);
+
+      pushDeckSeating(-5.42, 2.40, 6, 1.48, 0.72, true);
+
+      // Rear wall with recessed dark entry portals & steel H-columns
+      pushStandBox(concBuf, basis, 5.2, 5.2, 0, 0.58, 6.8, length - 0.2, CONC_MAIN, 0, 8);
+      for (const az of aisleZList) {
+        pushStandBox(concBuf, basis, 4.88, 5.1, az, 0.12, 2.1, 1.8, CONC_PORTAL, 0, 0);
       }
 
-      // Rear containment wall & structural columns + roof trusses
-      pushStandBox(basis, 5.2, 5.2, 0, 0.58, 6.8, length - 0.2, WHITE_MAIN);
-      const colCount = Math.max(4, Math.round(length / 15));
+      const colCount = Math.max(4, Math.round(length / 14.5));
       for (let c = 0; c <= colCount; c++) {
         const cz = -halfL + 1.2 + (c / colCount) * (length - 2.4);
-        pushStandBox(basis, 5.55, 5.65, cz, 0.52, 7.7, 0.54, STEEL_LIGHT);
-        pushStandBox(basis, 0.2, 9.25, cz, 11.4, 0.36, 0.38, STEEL_LIGHT, -0.13);
+        pushStandBox(steelBuf, basis, 5.58, 5.65, cz, 0.46, 7.8, 0.48, STEEL_FRAME, 0, 0);
+        pushStandBox(steelBuf, basis, 5.58, 1.9, cz, 0.74, 0.30, 0.74, STEEL_DARK, 0, 0);
+        pushThinBeam(steelBuf, basis, -3.55, 9.88, cz, 5.75, 8.67, cz, 0.32, 0.28, STEEL_FRAME);
+        pushThinBeam(steelBuf, basis, -0.8, 9.52, cz, 5.4, 6.4, cz, 0.12, 0.12, STEEL_DARK);
       }
 
-      // Architectural side cheek walls
-      for (const sideSign of [-1, 1]) {
-        const sz = sideSign * (halfL - 0.32);
-        pushStandBox(basis, 0.0, 4.8, sz, 11.4, 6.0, 0.6, WHITE_MAIN);
-        pushStandBox(basis, 0.2, 9.0, sz, 11.6, 0.24, 0.66, WHITE_MAIN, -0.13);
+      // Clean architectural side cheek walls framed with steel pilasters & sloped roof cap
+      for (const endSign of [-1, 1]) {
+        const zMid = endSign * (halfL - 0.31);
+        const zPil = endSign * (halfL + 0.03);
+        pushStandBox(concBuf, basis, 0.15, 5.15, zMid, 10.6, 6.7, 0.60, CONC_MAIN, 0, 8);
+        pushStandBox(concBuf, basis, 0.65, 5.15, endSign * (halfL + 0.02), 8.2, 4.8, 0.06, CONC_STEP, 0, 8);
+        pushStandBox(steelBuf, basis, -5.0, 5.15, zPil, 0.26, 6.8, 0.10, STEEL_FRAME, 0, 0);
+        pushStandBox(steelBuf, basis, 5.3, 5.15, zPil, 0.26, 6.8, 0.10, STEEL_FRAME, 0, 0);
+        pushThinBeam(steelBuf, basis, -3.7, 10.12, zMid, 5.85, 8.88, zMid, 0.24, 0.66, STEEL_DARK);
       }
 
-      // Angled canopy roof + soffit + front sector-color fascia
-      pushStandBox(basis, 0.2, 9.68, 0, 12.2, 0.3, length + 1.6, WHITE_MAIN, -0.13);
-      pushStandBox(basis, 0.2, 9.48, 0, 11.8, 0.14, length + 1.2, ROOF_SOFFIT, -0.13);
-      pushStandBox(basis, -5.8, 10.46, 0, 0.2, 0.5, length + 1.7, accentHex, -0.13);
-      pushStandBox(basis, -5.88, 10.64, 0, 0.12, 0.14, length + 1.75, WHITE_MAIN, -0.13);
+      // Partial cantilevered canopy roof (leaves front edge open to sun for crisp canopy shadow across seating)
+      pushStandBox(concBuf, basis, 1.15, 9.54, 0, 9.4, 0.26, length + 1.2, ROOF_CLAD, -0.13, 8);
+      pushStandBox(concBuf, basis, 1.15, 9.36, 0, 9.0, 0.12, length + 0.9, ROOF_SOFFIT, -0.13, 0);
+      for (const px of [-2.4, 0.0, 2.4, 4.4]) {
+        const py = 9.33 + (1.15 - px) * 0.13;
+        pushStandBox(steelBuf, basis, px, py, 0, 0.15, 0.16, length + 0.7, STEEL_DARK, -0.13, 0);
+      }
+      pushStandBox(steelBuf, basis, -3.52, 10.16, 0, 0.18, 0.38, length + 1.28, STEEL_DARK, -0.13, 0);
+      pushStandBox(steelBuf, basis, -3.60, 10.18, 0, 0.06, 0.16, length + 1.30, accentHex, -0.13, 0);
+      if (isNightLit) {
+        pushStandBox(steelBuf, basis, -2.85, 9.26, 0, 0.20, 0.07, length - 0.5, 0xe8edf5, -0.13, 0);
+      }
     }
   };
 
-  // Build circuit grandstands (covered + newly added open-air roofless stands)
   for (const gsCfg of allGrandstands) {
     appendGrandstand(gsCfg);
   }
 
   unitBoxGeo.dispose();
 
-  const standStructGeo = new THREE.BufferGeometry();
-  standStructGeo.setAttribute('position', new THREE.Float32BufferAttribute(gsPositions, 3));
-  standStructGeo.setAttribute('normal', new THREE.Float32BufferAttribute(gsNormals, 3));
-  standStructGeo.setAttribute('color', new THREE.Float32BufferAttribute(gsColors, 3));
-  standStructGeo.computeBoundingSphere();
+  const canCastStandShadows = !isMobileTrackPerf && !isSingapore && !isAbuDhabi && enableShadows;
 
-  const standStructMat = new THREE.MeshStandardMaterial({
+  const canReceiveStandShadows = !isMobileTrackPerf && !isSingapore && !isAbuDhabi && enableShadows;
+
+  const standConcGeo = buildStandGeometry(concBuf);
+  const standConcMat = new THREE.MeshStandardMaterial({
     vertexColors: true,
-    roughness: 0.88,
-    metalness: 0.05,
-    envMapIntensity: 0.14,
-    ...(isNightLit ? { emissive: 0x262f3b, emissiveIntensity: 0.34 } : {}),
-    flatShading: true,
-  });
-  const standStructMesh = new THREE.Mesh(standStructGeo, standStructMat);
-  standStructMesh.castShadow = !isMobileTrackPerf && !isSingapore && !isAbuDhabi && enableShadows;
-  standStructMesh.receiveShadow = enableShadows;
-  group.add(standStructMesh);
-
-  const specGeo = new THREE.BoxGeometry(0.50, 0.76, 0.48);
-  const specMat = new THREE.MeshStandardMaterial({
-    roughness: 0.80,
+    map: gsConcreteTex,
+    roughness: 0.86,
     metalness: 0.04,
-    envMapIntensity: 0.14,
-    ...(isNightLit ? { emissive: 0x222e40, emissiveIntensity: 0.38 } : {}),
-    flatShading: true,
+    envMapIntensity: 0.16,
+    ...(isNightLit ? { emissive: 0x262f3b, emissiveIntensity: 0.30 } : {}),
   });
-  const specCount = gsSpecColors.length;
-  const specInst = new THREE.InstancedMesh(specGeo, specMat, Math.max(1, specCount));
-  const specColTmp = new THREE.Color();
-  const specMatArray = specInst.instanceMatrix.array as Float32Array;
-  specMatArray.set(gsSpecMatrices);
-  for (let i = 0; i < specCount; i++) {
-    specColTmp.setHex(gsSpecColors[i]);
-    specInst.setColorAt(i, specColTmp);
-  }
-  specInst.instanceMatrix.needsUpdate = true;
-  if (specInst.instanceColor) specInst.instanceColor.needsUpdate = true;
-  specInst.computeBoundingSphere();
-  group.add(specInst);
+  const standConcMesh = new THREE.Mesh(standConcGeo, standConcMat);
+  standConcMesh.castShadow = canCastStandShadows;
+  standConcMesh.receiveShadow = canReceiveStandShadows;
+  standConcMesh.frustumCulled = true;
+  group.add(standConcMesh);
 
-  disposables.push(standStructGeo, standStructMat, specGeo, specMat);
+  const standSteelGeo = buildStandGeometry(steelBuf);
+  const standSteelMat = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    roughness: 0.44,
+    metalness: 0.62,
+    envMapIntensity: 0.36,
+    ...(isNightLit ? { emissive: 0x1b222d, emissiveIntensity: 0.26 } : {}),
+  });
+  const standSteelMesh = new THREE.Mesh(standSteelGeo, standSteelMat);
+  standSteelMesh.castShadow = canCastStandShadows;
+  standSteelMesh.receiveShadow = canReceiveStandShadows;
+  standSteelMesh.frustumCulled = true;
+  group.add(standSteelMesh);
+
+  const standCrowdGeo = buildStandGeometry(crowdBuf);
+  const standCrowdMat = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    map: gsCrowdTex,
+    roughness: 0.92,
+    metalness: 0.02,
+    envMapIntensity: 0.12,
+    ...(isNightLit ? { emissive: 0x3b4252, emissiveMap: gsCrowdTex, emissiveIntensity: 0.42 } : {}),
+  });
+  const standCrowdMesh = new THREE.Mesh(standCrowdGeo, standCrowdMat);
+  standCrowdMesh.castShadow = false;
+  standCrowdMesh.receiveShadow = canReceiveStandShadows;
+  standCrowdMesh.frustumCulled = true;
+  group.add(standCrowdMesh);
+
+  const standFasciaGeo = buildStandGeometry(fasciaBuf);
+  const standFasciaMat = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    map: gsFasciaTex,
+    roughness: 0.48,
+    metalness: 0.24,
+    envMapIntensity: 0.26,
+    side: THREE.DoubleSide,
+    ...(isNightLit ? { emissive: 0x334155, emissiveMap: gsFasciaTex, emissiveIntensity: 0.50 } : {}),
+  });
+  const standFasciaMesh = new THREE.Mesh(standFasciaGeo, standFasciaMat);
+  standFasciaMesh.castShadow = false;
+  standFasciaMesh.receiveShadow = canReceiveStandShadows;
+  standFasciaMesh.frustumCulled = true;
+  group.add(standFasciaMesh);
+
+  disposables.push(
+    gsConcreteTex,
+    gsCrowdTex,
+    gsFasciaTex,
+    standConcGeo,
+    standConcMat,
+    standSteelGeo,
+    standSteelMat,
+    standCrowdGeo,
+    standCrowdMat,
+    standFasciaGeo,
+    standFasciaMat
+  );
 
   // 10a. Stylized Low-Poly Observation Tower Landmark (e.g. COTA Austin Carousel/Stadium Infield, 1 single draw call!)
   if (def.observationTower) {
@@ -9839,7 +10708,7 @@ export function buildCircuitTrack(
     });
     const towerMesh = new THREE.Mesh(towerGeo, towerMat);
     towerMesh.castShadow = !isMobileTrackPerf && enableShadows;
-    towerMesh.receiveShadow = enableShadows;
+    towerMesh.receiveShadow = !isMobileTrackPerf && enableShadows;
     group.add(towerMesh);
     disposables.push(towerGeo, towerMat);
   }
@@ -9981,7 +10850,7 @@ export function buildCircuitTrack(
     });
     const ferrisBaseMesh = new THREE.Mesh(ferrisBaseGeo, ferrisMat);
     ferrisBaseMesh.castShadow = !isMobileTrackPerf && !isSingapore && enableShadows;
-    ferrisBaseMesh.receiveShadow = !isSingapore && enableShadows;
+    ferrisBaseMesh.receiveShadow = !isMobileTrackPerf && !isSingapore && enableShadows;
 
     ferrisRotorMesh = new THREE.Mesh(ferrisRotorGeo, ferrisMat);
     ferrisRotorMesh.position.set(0, HUB_Y, 0);
@@ -10089,23 +10958,43 @@ export function buildCircuitTrack(
   });
   disposables.push(boardGeo, boardPostGeo);
 
-  for (const { markers: [t150, t100, t50], side } of def.brakingMarkers) {
-    [t150, t100, t50].forEach((tVal, idxB) => {
-      const s = samples[Math.floor(tVal * SAMPLE_COUNT) % SAMPLE_COUNT];
-      const wallLat = side < 0 ? getLeftWallOffset(s.t, toPitParam(s.t)) : getRightWallOffset(toPitParam(s.t), s.t);
-      const lat = wallLat + side * 0.95;
-      const bPos = s.point.clone().addScaledVector(s.right, lat);
-      const bGroup = new THREE.Group();
-      bGroup.position.set(bPos.x, bPos.y, bPos.z);
-      bGroup.rotation.y = Math.atan2(-s.tangent.x, -s.tangent.z);
-      const post = new THREE.Mesh(boardPostGeo, fenceSteelMat);
-      post.position.set(0, 0.92, 0);
-      const face = new THREE.Mesh(boardGeo, boardTextures[idxB]);
-      face.position.set(0, 1.88, 0);
-      face.rotation.y = Math.PI / 2;
-      bGroup.add(post, face);
-      group.add(bGroup);
-    });
+  const totalBrakingBoards = def.brakingMarkers.length * 3;
+  if (totalBrakingBoards > 0) {
+    const boardPostInst = new THREE.InstancedMesh(boardPostGeo, fenceSteelMat, totalBrakingBoards);
+    const bpDummy = new THREE.Object3D();
+    const bpParentMat = new THREE.Matrix4();
+    const bpLocalMat = new THREE.Matrix4();
+    let bpIdx = 0;
+    for (const { markers: [t150, t100, t50], side } of def.brakingMarkers) {
+      const arr = [t150, t100, t50];
+      for (let idxB = 0; idxB < 3; idxB++) {
+        const s = samples[Math.floor(arr[idxB] * SAMPLE_COUNT) % SAMPLE_COUNT];
+        const wallLat =
+          side < 0 ? getLeftWallOffset(s.t, toPitParam(s.t)) : getRightWallOffset(toPitParam(s.t), s.t);
+        const lat = wallLat + side * 0.95;
+        const bPosX = s.point.x + s.right.x * lat;
+        const bPosY = s.point.y + s.right.y * lat;
+        const bPosZ = s.point.z + s.right.z * lat;
+        const rotY = Math.atan2(-s.tangent.x, -s.tangent.z);
+
+        bpDummy.position.set(bPosX, bPosY, bPosZ);
+        bpDummy.rotation.set(0, rotY, 0);
+        bpDummy.scale.set(1, 1, 1);
+        bpDummy.updateMatrix();
+        bpParentMat.copy(bpDummy.matrix);
+
+        bpLocalMat.makeTranslation(0, 0.92, 0).premultiply(bpParentMat);
+        boardPostInst.setMatrixAt(bpIdx++, bpLocalMat);
+
+        const face = new THREE.Mesh(boardGeo, boardTextures[idxB]);
+        face.position.set(bPosX, bPosY + 1.88, bPosZ);
+        face.rotation.set(0, rotY + Math.PI / 2, 0);
+        group.add(face);
+      }
+    }
+    boardPostInst.instanceMatrix.needsUpdate = true;
+    boardPostInst.computeBoundingSphere();
+    group.add(boardPostInst);
   }
 
   // Advance Pit Entry Signboards (large, high-contrast 100m warning + gate marker on active pitSide before pit entrance)
@@ -10690,8 +11579,8 @@ export function buildCircuitTrack(
         cityGeo.setAttribute('color', new THREE.Float32BufferAttribute(uChunkCol[c], 3));
         cityGeo.computeBoundingSphere();
         const cityMesh = new THREE.Mesh(cityGeo, cityMat);
-        cityMesh.castShadow = !isMobileTrackPerf && !isSingapore && enableShadows;
-        cityMesh.receiveShadow = !isSingapore && enableShadows;
+        cityMesh.castShadow = false;
+        cityMesh.receiveShadow = !isMobileTrackPerf && !isSingapore && enableShadows;
         group.add(cityMesh);
         disposables.push(cityGeo);
       }
@@ -12116,6 +13005,38 @@ export function buildCircuitTrack(
   let lastAppliedWetness = -1;
   let pitBeaconTime = 0;
 
+  // Freeze static track scene-graph matrices & ensure instanced bounding spheres for clean frustum culling
+  const dynamicTrackNodes = new Set<THREE.Object3D>([
+    cloudGroup,
+    floatingPitBeaconGroup,
+    activePitTargetGroup,
+  ]);
+  if (ferrisRotorMesh) dynamicTrackNodes.add(ferrisRotorMesh);
+  const dynamicAncestors = new Set<THREE.Object3D>([group]);
+  dynamicTrackNodes.forEach((node) => {
+    let p: THREE.Object3D | null = node.parent;
+    while (p) {
+      dynamicAncestors.add(p);
+      p = p.parent;
+    }
+  });
+  group.updateMatrixWorld(true);
+  group.traverse((obj) => {
+    if (dynamicTrackNodes.has(obj) || dynamicAncestors.has(obj)) return;
+    let p: THREE.Object3D | null = obj.parent;
+    while (p) {
+      if (dynamicTrackNodes.has(p)) return;
+      p = p.parent;
+    }
+    obj.matrixAutoUpdate = false;
+    if ((obj as THREE.InstancedMesh).isInstancedMesh) {
+      const im = obj as THREE.InstancedMesh;
+      if (im !== rlInst && !im.boundingSphere) {
+        im.computeBoundingSphere();
+      }
+    }
+  });
+
   return {
     circuitId: def.id,
     pitSide,
@@ -12140,13 +13061,13 @@ export function buildCircuitTrack(
         return;
       }
       lastAppliedWetness = w;
-      const rough = THREE.MathUtils.lerp(0.92, 0.48, w);
-      const spec = THREE.MathUtils.lerp(0.06, 0.22, w);
+      const rough = THREE.MathUtils.lerp(0.95, 0.48, w);
+      const spec = THREE.MathUtils.lerp(0.04, 0.22, w);
       trackMat.color.copy(_wetAsphaltDry).lerp(_wetAsphaltWet, w);
       trackMat.roughness = rough;
       trackMat.specularIntensity = spec;
       if (isNightLit) {
-        trackMat.emissiveIntensity = THREE.MathUtils.lerp(0.44, 0.32, w);
+        trackMat.emissiveIntensity = THREE.MathUtils.lerp(0.4, 0.28, w);
         pitAsphaltMat.emissiveIntensity = trackMat.emissiveIntensity;
       }
       pitAsphaltMat.color.copy(trackMat.color);
@@ -12187,6 +13108,19 @@ export function buildCircuitTrack(
     setActivePitTeam,
     projectPoint,
     projectPointInto,
+    resetDynamicState() {
+      cloudGroup.rotation.y = 0;
+      pitBeaconTime = 0;
+      floatingPitBeaconGroup.position.y = floatingPitBeaconBaseY;
+      activePitTargetMat.emissiveIntensity = 0.45;
+      if (lastAppliedWetness !== 0) {
+        lastAppliedWetness = -1;
+      }
+      startLightsBulbs.forEach((mat) => {
+        mat.color.setHex(0x3f3f46);
+        mat.emissive.setHex(0x000000);
+      });
+    },
     dispose() {
       for (const item of disposables) {
         item.dispose();

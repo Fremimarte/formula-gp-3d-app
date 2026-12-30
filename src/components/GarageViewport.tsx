@@ -1,13 +1,22 @@
 import { useEffect, useRef } from 'react';
 import * as THREE from 'three';
-import { createF1CarRig, CarRig, setF1RainLightLit } from '../game/carModel';
+import { isLockedNoseTipLayer } from '../data/teams';
+import {
+  createF1CarRig,
+  CarRig,
+  markSharedCarTexturesDirty,
+  rebuildSharedNumberTextures,
+  setF1RainLightLit,
+} from '../game/carModel';
 import {
   getLayerMirrorPose,
   getLayerWorldHalfSize,
   hitTestLayerAtZoneUv,
   hitTestSingleLayer,
   isInsideCockpitTubLocal,
+  markAllLiveryTexturesDirty,
   projectLocalHitToLiveryZone,
+  rebuildLiveryTextTextures,
   zoneUvToLocalAxes,
 } from '../game/liveryCanvas';
 import {
@@ -57,6 +66,7 @@ interface GarageViewportProps {
   isCssRotated?: boolean;
   paused?: boolean;
   liveryEditorActive?: boolean;
+  garagePanelCollapsed?: boolean;
   cameraPanMode?: boolean;
   cameraViewRequest?: GarageCameraViewRequest | null;
   selectedLayerId?: string | null;
@@ -491,6 +501,7 @@ export function GarageViewport({
   isCssRotated = false,
   paused = false,
   liveryEditorActive = false,
+  garagePanelCollapsed = false,
   cameraPanMode = false,
   cameraViewRequest = null,
   selectedLayerId = null,
@@ -512,6 +523,7 @@ export function GarageViewport({
   const isCssRotatedRef = useRef(isCssRotated);
   const pausedRef = useRef(paused);
   const liveryEditorActiveRef = useRef(liveryEditorActive);
+  const garagePanelCollapsedRef = useRef(garagePanelCollapsed);
   const cameraPanModeRef = useRef(cameraPanMode);
   const selectedLayerIdRef = useRef<string | null>(selectedLayerId);
   const snapCenterEnabledRef = useRef(snapCenterEnabled);
@@ -520,6 +532,8 @@ export function GarageViewport({
   const onPatchLayerRef = useRef(onPatchLayer);
   const onRegisterPlacementResolverRef = useRef(onRegisterPlacementResolver);
   const resumeLoopRef = useRef<(() => void) | null>(null);
+  const refreshGarageRef = useRef<((forceRebuildEnv?: boolean) => void) | null>(null);
+  const prevPausedRef = useRef(paused);
   const refitFramingRef = useRef<(() => void) | null>(null);
   const focusLayerFnRef = useRef<((layerId: string) => void) | null>(null);
   const suppressNextFocusRef = useRef(false);
@@ -567,6 +581,7 @@ export function GarageViewport({
   isCssRotatedRef.current = isCssRotated;
   pausedRef.current = paused;
   liveryEditorActiveRef.current = liveryEditorActive;
+  garagePanelCollapsedRef.current = garagePanelCollapsed;
   cameraPanModeRef.current = cameraPanMode;
   selectedLayerIdRef.current = selectedLayerId;
   snapCenterEnabledRef.current = snapCenterEnabled;
@@ -593,6 +608,10 @@ export function GarageViewport({
     }
     refitFramingRef.current?.();
   }, [liveryEditorActive, initialGarageYaw]);
+
+  useEffect(() => {
+    refitFramingRef.current?.();
+  }, [garagePanelCollapsed]);
 
   useEffect(() => {
     if (!cameraViewRequest || cameraViewRequest.nonce === lastPresetNonceRef.current) return;
@@ -628,8 +647,8 @@ export function GarageViewport({
   }, [cameraViewRequest]);
 
   useEffect(() => {
-    if (!liveryEditorActive || !selectedLayerId) {
-      if (!selectedLayerId) {
+    if (!liveryEditorActive || !selectedLayerId || isLockedNoseTipLayer({ id: selectedLayerId })) {
+      if (!selectedLayerId || (selectedLayerId && isLockedNoseTipLayer({ id: selectedLayerId }))) {
         lastFocusedLayerIdRef.current = null;
       }
       return;
@@ -644,7 +663,16 @@ export function GarageViewport({
   }, [liveryEditorActive, selectedLayerId]);
 
   useEffect(() => {
+    const returningFromPause = prevPausedRef.current && !paused;
+    prevPausedRef.current = paused;
     if (!paused) {
+      if (returningFromPause && refreshGarageRef.current) {
+        // Yield a frame so the main menu paints immediately before checking/re-uploading GPU assets
+        const rafId = requestAnimationFrame(() => {
+          refreshGarageRef.current?.(false);
+        });
+        return () => cancelAnimationFrame(rafId);
+      }
       resumeLoopRef.current?.();
     }
   }, [paused]);
@@ -681,10 +709,37 @@ export function GarageViewport({
     }
     container.appendChild(renderer.domElement);
 
+    let disposed = false;
+    let contextLost = false;
+    let retryTimerId: number | null = null;
+    let reuploadAllGarageTexturesFn: ((forceRebuildEnv?: boolean) => void) | null = null;
+    const clearRetryTimer = () => {
+      if (retryTimerId !== null) {
+        window.clearTimeout(retryTimerId);
+        retryTimerId = null;
+      }
+    };
+
     const onContextLost = (e: Event) => {
       e.preventDefault();
+      contextLost = true;
+      clearRetryTimer();
+    };
+    const onContextRestored = () => {
+      if (disposed) return;
+      contextLost = false;
+      try {
+        renderer.state.reset();
+      } catch {
+        // ignore if context is still settling
+      }
+      reuploadAllGarageTexturesFn?.(true);
+      if (!pausedRef.current) {
+        resumeLoopRef.current?.();
+      }
     };
     renderer.domElement.addEventListener('webglcontextlost', onContextLost);
+    renderer.domElement.addEventListener('webglcontextrestored', onContextRestored);
 
     renderer.toneMappingExposure = 0.88;
 
@@ -692,7 +747,7 @@ export function GarageViewport({
     scene.background = new THREE.Color(0xcbd5e1);
     scene.fog = new THREE.Fog(0xdbe4ef, 18, 44);
 
-    const envTex = applyRoomEnvironment(scene, renderer);
+    let envTex = applyRoomEnvironment(scene, renderer);
     scene.environmentIntensity = 0.38;
     const maxAniso = renderer.capabilities.getMaxAnisotropy?.() ?? 4;
 
@@ -741,19 +796,22 @@ export function GarageViewport({
     camera.lookAt(defaultLookTarget);
 
     const getSafeViewportRect = (w: number, h: number) => {
+      if (liveryEditorActiveRef.current && garagePanelCollapsedRef.current) {
+        const top = window.innerWidth >= 640 ? 48 : 42;
+        const bottom = window.innerWidth >= 640 ? 54 : 48;
+        return { left: 10, right: 10, top, bottom };
+      }
       const sidebarRaw = liveryEditorActiveRef.current
-        ? window.innerWidth >= 640
-          ? 405
-          : 325
+        ? Math.min(345, Math.max(245, w * 0.34))
         : window.innerWidth >= 640
           ? 258
           : 215;
-      const left = Math.min(sidebarRaw, w * 0.56);
+      const left = Math.min(sidebarRaw, w * 0.5);
       if (!liveryEditorActiveRef.current) {
         return { left, right: 0, top: 0, bottom: 0 };
       }
-      const top = window.innerWidth >= 640 ? 50 : 44;
-      const bottom = window.innerWidth >= 640 ? 64 : 56;
+      const top = window.innerWidth >= 640 ? 48 : 42;
+      const bottom = window.innerWidth >= 640 ? 54 : 48;
       const right = 12;
       return { left, right, top, bottom };
     };
@@ -1347,6 +1405,113 @@ export function GarageViewport({
     carRigRef.current = carRig;
     setF1RainLightLit(false);
 
+    const rebuildGarageEnvAndLights = () => {
+      try {
+        renderer.toneMapping = THREE.ACESFilmicToneMapping;
+        renderer.toneMappingExposure = 0.88;
+        const oldEnv = envTex;
+        envTex = applyRoomEnvironment(scene, renderer);
+        scene.environmentIntensity = 0.38;
+        if (oldEnv && oldEnv !== envTex) {
+          oldEnv.dispose();
+        }
+        hemi.intensity = 0.56;
+        keyLight.intensity = 1.32;
+        bayDaylight.intensity = 0.52;
+        frontFillLight.intensity = 0.28;
+        const wantShadows = !isSoftwareGl && (graphicsRef.current?.shadowsEnabled ?? true);
+        renderer.shadowMap.enabled = wantShadows;
+        renderer.shadowMap.autoUpdate = wantShadows;
+        keyLight.castShadow = wantShadows;
+        if (wantShadows) {
+          keyLight.shadow.needsUpdate = true;
+        }
+      } catch (err) {
+        console.warn('Garage environment restore warning:', err);
+      }
+    };
+
+    const reuploadAllGarageTextures = (forceRebuildEnv = false) => {
+      if (disposed || contextLost) return;
+      if (forceRebuildEnv || !scene.environment) {
+        rebuildGarageEnvAndLights();
+      }
+      for (let i = 0; i < disposeTexs.length; i++) {
+        disposeTexs[i].needsUpdate = true;
+      }
+      markAllLiveryTexturesDirty();
+      markSharedCarTexturesDirty();
+      const ready =
+        carRigRef.current?.refreshTextures(teamRef.current, driverRef.current) ?? true;
+      if (!isSoftwareGl && forceRebuildEnv) {
+        try {
+          renderer.compile(scene, camera);
+        } catch (err) {
+          console.warn('Garage shader recompile warning:', err);
+        }
+      }
+      if (!ready && retryTimerId === null && !disposed) {
+        retryTimerId = window.setTimeout(() => {
+          retryTimerId = null;
+          if (disposed || contextLost) return;
+          markAllLiveryTexturesDirty();
+          markSharedCarTexturesDirty();
+          carRigRef.current?.refreshTextures(teamRef.current, driverRef.current);
+          if (!pausedRef.current) {
+            resumeLoopRef.current?.();
+          }
+        }, 250);
+      }
+    };
+
+    reuploadAllGarageTexturesFn = reuploadAllGarageTextures;
+    refreshGarageRef.current = (forceRebuildEnv = false) => {
+      if (disposed || contextLost) return;
+      if (!pausedRef.current) {
+        resumeLoopRef.current?.();
+      }
+      window.setTimeout(() => {
+        if (disposed || contextLost || pausedRef.current) return;
+        reuploadAllGarageTextures(forceRebuildEnv);
+      }, 0);
+    };
+
+    const onVisibilityChange = () => {
+      if (!document.hidden && !disposed && !pausedRef.current && !contextLost) {
+        reuploadAllGarageTextures(false);
+        resumeLoopRef.current?.();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibilityChange);
+
+    // Guarantee crisp racing numbers and text decals once webfonts settle
+    if (typeof document !== 'undefined' && document.fonts?.ready) {
+      document.fonts.ready
+        .then(() => {
+          if (disposed) return;
+          rebuildSharedNumberTextures();
+          rebuildLiveryTextTextures();
+          if (!contextLost) {
+            carRigRef.current?.refreshTextures(teamRef.current, driverRef.current);
+            if (!pausedRef.current) {
+              resumeLoopRef.current?.();
+            }
+          }
+        })
+        .catch(() => {
+          // ignore font readiness rejections
+        });
+    }
+
+    // Retry once automatically if initial car mount didn't have ready livery/number canvases
+    if (!carRig.hasReadyTextures() && retryTimerId === null) {
+      retryTimerId = window.setTimeout(() => {
+        retryTimerId = null;
+        if (disposed || contextLost) return;
+        reuploadAllGarageTextures(false);
+      }, 250);
+    }
+
     if (!isSoftwareGl) {
       try {
         renderer.compile(scene, camera);
@@ -1362,11 +1527,20 @@ export function GarageViewport({
       const w = container.clientWidth || fallbackW;
       const h = container.clientHeight || fallbackH;
       if (w <= 0 || h <= 0) return;
+      const wantPr = resolveTargetPixelRatio(
+        isSoftwareGl,
+        window.innerWidth <= 900,
+        graphicsRef.current?.resolutionScale ?? 'normal'
+      );
+      if (Math.abs(renderer.getPixelRatio() - wantPr) > 0.01) {
+        renderer.setPixelRatio(wantPr);
+      }
       applyCameraFraming(w, h);
       renderer.setSize(w, h);
     };
     refitFramingRef.current = handleResize;
     window.addEventListener('resize', handleResize);
+    window.addEventListener('orientationchange', handleResize);
     const resizeObserver =
       typeof ResizeObserver !== 'undefined' ? new ResizeObserver(handleResize) : null;
     resizeObserver?.observe(container);
@@ -1714,7 +1888,7 @@ export function GarageViewport({
       if (!liveryEditorActiveRef.current) return;
       const layers = teamRef.current.liveryLayers ?? [];
       const layer = layers.find((l) => l.id === layerId);
-      if (!layer) return;
+      if (!layer || isLockedNoseTipLayer(layer)) return;
       const info = getLayerWorldFocusInfo(layer);
       const clamped = clampOrbitTarget(info.worldPos.x, info.worldPos.y, info.worldPos.z);
       const camDir = camera.position.clone().sub(info.worldPos).normalize();
@@ -1808,7 +1982,7 @@ export function GarageViewport({
       const selId = selectedLayerIdRef.current;
       const layers = teamRef.current.liveryLayers ?? [];
       const layer = selId ? layers.find((l) => l.id === selId) : null;
-      if (!layer || !layer.visible || layer.opacity <= 0.01) {
+      if (!layer || isLockedNoseTipLayer(layer) || !layer.visible || layer.opacity <= 0.01) {
         hideGizmo();
         return;
       }
@@ -2112,6 +2286,7 @@ export function GarageViewport({
         const selLayer = activeLayerId ? layers.find((l) => l.id === activeLayerId) : null;
         if (
           selLayer &&
+          !isLockedNoseTipLayer(selLayer) &&
           (gestureMode === 'move' || gestureMode === 'scale' || gestureMode === 'rotate')
         ) {
           gestureMode = 'pinch_decal';
@@ -2157,7 +2332,9 @@ export function GarageViewport({
 
       // 1. Check active gizmo handles first (using clamped handle positions so edge handles remain grabbable)
       if (cachedGizmo.visible && cachedGizmo.layerId) {
-        const selLayer = layers.find((l) => l.id === cachedGizmo.layerId);
+        const selLayer = layers.find(
+          (l) => l.id === cachedGizmo.layerId && !isLockedNoseTipLayer(l)
+        );
         if (selLayer) {
           const distRot = Math.hypot(pt.lx - cachedGizmo.rotX, pt.ly - cachedGizmo.rotY);
           if (distRot <= 22) {
@@ -2222,16 +2399,18 @@ export function GarageViewport({
       if (carHit) {
         const proj = projectLocalHitToLiveryZone(carHit.localPt, carHit.localNrm, null);
         if (proj) {
-          const selLayer = selectedLayerIdRef.current
-            ? layers.find((l) => l.id === selectedLayerIdRef.current)
-            : null;
+          const editableLayers = layers.filter((l) => !isLockedNoseTipLayer(l));
+          const selLayer =
+            selectedLayerIdRef.current && !isLockedNoseTipLayer({ id: selectedLayerIdRef.current })
+              ? editableLayers.find((l) => l.id === selectedLayerIdRef.current)
+              : null;
           let picked: { layer: LiveryLayer; isMirror: boolean } | null = null;
           if (selLayer) {
             const hitSel = hitTestSingleLayer(selLayer, proj.zone, proj.u, proj.v);
             if (hitSel) picked = { layer: selLayer, isMirror: hitSel.isMirror };
           }
           if (!picked) {
-            picked = hitTestLayerAtZoneUv(layers, proj.zone, proj.u, proj.v);
+            picked = hitTestLayerAtZoneUv(editableLayers, proj.zone, proj.u, proj.v);
           }
 
           if (picked) {
@@ -2594,7 +2773,6 @@ export function GarageViewport({
     window.addEventListener('pointercancel', onPointerUp);
 
     let frameId = 0;
-    let disposed = false;
     let loopRunning = false;
     const clock = new THREE.Clock();
     let elapsed = 0;
@@ -2605,7 +2783,7 @@ export function GarageViewport({
 
     const tick = () => {
       if (disposed) return;
-      if (pausedRef.current) {
+      if (pausedRef.current || contextLost) {
         loopRunning = false;
         return;
       }
@@ -2750,7 +2928,7 @@ export function GarageViewport({
     };
 
     resumeLoopRef.current = () => {
-      if (disposed || loopRunning || pausedRef.current) return;
+      if (disposed || loopRunning || pausedRef.current || contextLost) return;
       clock.getDelta();
       loopRunning = true;
       tick();
@@ -2762,28 +2940,48 @@ export function GarageViewport({
 
     return () => {
       disposed = true;
+      clearRetryTimer();
       resumeLoopRef.current = null;
+      refreshGarageRef.current = null;
       refitFramingRef.current = null;
       focusLayerFnRef.current = null;
       onRegisterPlacementResolverRef.current?.(null);
       cancelAnimationFrame(frameId);
       clearTimeout(frameId);
       window.removeEventListener('resize', handleResize);
+      window.removeEventListener('orientationchange', handleResize);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       resizeObserver?.disconnect();
       dom.removeEventListener('pointerdown', onPointerDown);
       dom.removeEventListener('contextmenu', onContextMenu);
       dom.removeEventListener('wheel', onWheel);
       dom.removeEventListener('webglcontextlost', onContextLost);
+      dom.removeEventListener('webglcontextrestored', onContextRestored);
       window.removeEventListener('pointermove', onPointerMove);
       window.removeEventListener('pointerup', onPointerUp);
       window.removeEventListener('pointercancel', onPointerUp);
-      for (const g of disposeGeos) g.dispose();
-      for (const m of disposeMats) m.dispose();
-      for (const t of disposeTexs) t.dispose();
-      envTex?.dispose();
-      renderer.dispose();
       if (dom.parentElement === container) {
         container.removeChild(dom);
+      }
+
+      const geosToDispose = disposeGeos.slice();
+      const matsToDispose = disposeMats.slice();
+      const texsToDispose = disposeTexs.slice();
+      const envToDispose = envTex;
+      const rendererToDispose = renderer;
+      const runDeferredDispose = () => {
+        for (let i = 0; i < geosToDispose.length; i++) geosToDispose[i].dispose();
+        for (let i = 0; i < matsToDispose.length; i++) matsToDispose[i].dispose();
+        for (let i = 0; i < texsToDispose.length; i++) texsToDispose[i].dispose();
+        envToDispose?.dispose();
+        rendererToDispose.dispose();
+      };
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          window.setTimeout(runDeferredDispose, 0);
+        });
+      } else {
+        window.setTimeout(runDeferredDispose, 0);
       }
     };
   }, []);

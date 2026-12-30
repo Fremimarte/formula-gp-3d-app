@@ -20,8 +20,8 @@ export function IntroSplashScreen({ loadingText, onComplete }: IntroSplashScreen
       setBarFilled(true);
     });
 
-    const fadeMs = 5000;
-    const doneMs = prefersReducedMotion ? 5100 : 5400;
+    const fadeMs = prefersReducedMotion ? 7900 : 7600;
+    const doneMs = 8000;
 
     const fadeTimer = window.setTimeout(() => {
       setFadingOut(true);
@@ -51,11 +51,11 @@ export function IntroSplashScreen({ loadingText, onComplete }: IntroSplashScreen
           src="/assets/aistudio/1797006619899_a7b5ee80.png"
           alt="Fremigames"
           draggable={false}
-          className="w-[138px] h-[138px] sm:w-[192px] sm:h-[192px] object-contain [image-rendering:pixelated] drop-shadow-[0_14px_26px_rgba(0,0,0,0.75)]"
+          className="w-[69px] h-[69px] sm:w-[96px] sm:h-[96px] object-contain [image-rendering:pixelated] drop-shadow-[0_7px_13px_rgba(0,0,0,0.75)]"
         />
 
-        <div className="mt-5 sm:mt-6 text-center">
-          <div className="font-display font-bold tracking-[0.14em] text-[24px] sm:text-[34px] text-[#edf1f5] leading-none uppercase drop-shadow-[0_2px_10px_rgba(0,0,0,0.5)]">
+        <div className="mt-2.5 sm:mt-3 text-center">
+          <div className="font-display font-bold tracking-[0.14em] text-[12px] sm:text-[17px] text-[#edf1f5] leading-none uppercase drop-shadow-[0_1px_5px_rgba(0,0,0,0.5)]">
             FREMIGAMES
           </div>
         </div>
@@ -65,7 +65,7 @@ export function IntroSplashScreen({ loadingText, onComplete }: IntroSplashScreen
       <div className="absolute bottom-6 sm:bottom-8 inset-x-0 flex flex-col items-center">
         <div className="w-32 sm:w-40 h-[3px] rounded-full bg-white/15 overflow-hidden">
           <div
-            className={`h-full rounded-full bg-[#e2e8f0] transition-[width] duration-[4900ms] ease-out ${
+            className={`h-full rounded-full bg-[#e2e8f0] transition-[width] duration-[7500ms] ease-out ${
               barFilled ? 'w-full' : 'w-0'
             }`}
           />

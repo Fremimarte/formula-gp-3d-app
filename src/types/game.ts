@@ -177,7 +177,12 @@ export type ProfileStatsScope = ActiveRaceMode | 'all';
 
 export interface PlayerProfile {
   name: string;
+  firstName: string;
+  lastName: string;
+  code: string;
+  number: number;
   flagCode: string;
+  helmetColor: string;
   avatarDataUrl: string | null;
   stats: PlayerStats;
   statsByMode: PlayerStatsByMode;
@@ -439,6 +444,10 @@ export interface GraphicsConfig {
   fpsLimit: GraphicsFpsLimit;
 }
 
+export type PitStopMode = 'manual' | 'auto';
+
+export type PitTireCorner = 'fl' | 'fr' | 'rl' | 'rr';
+
 export interface GameSettings {
   language: LanguageCode;
   circuitId: CircuitId;
@@ -455,6 +464,7 @@ export interface GameSettings {
   graphics: GraphicsConfig;
   tireCompound: TireCompoundId;
   drsMode: DrsMode;
+  pitStopMode: PitStopMode;
   weatherMode: WeatherMode;
   aiDifficulty: AiDifficulty;
   drivingMode: DrivingMode;
@@ -524,4 +534,5 @@ export interface RaceTelemetry {
   formationApproachingBox?: boolean;
   formationInBox?: boolean;
   formationTireTemp?: number;
+  aiWinner?: { lastName: string; flagCode: string } | null;
 }

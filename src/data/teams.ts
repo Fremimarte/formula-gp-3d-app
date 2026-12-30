@@ -1233,7 +1233,7 @@ export function isTeamAtDefaultLivery(team: TeamConfig, defaultTeam: TeamConfig)
 }
 
 const TEAMS_STORAGE_KEY = 'apex_formula_gp_teams_v1';
-const SELECTED_TEAM_STORAGE_KEY = 'apex_formula_gp_selected_team_v1';
+const SELECTED_TEAM_STORAGE_KEY = 'apex_formula_gp_selected_team_v2';
 const LIVERY_SEED_STORAGE_KEY = 'apex_formula_gp_livery_seed_v1';
 const CURRENT_LIVERY_SEED_VERSION = '2';
 
@@ -1283,6 +1283,23 @@ const clampNum = (v: unknown, min: number, max: number, fallback: number): numbe
   if (!Number.isFinite(n)) return fallback;
   return Math.max(min, Math.min(max, n));
 };
+
+const LOCKED_NOSE_TIP_LAYER_IDS = new Set<string>([
+  'ly_my0j6x49_u9za', // rossa (Femani)
+  'ly_my09lcmd_5fwy', // solaris (Mcklein)
+  'ly_my0b3pmt_dm4a', // trident (Bed Rull)
+  'ly_my0kdg6b_qota', // silvercrest (Meredith Arrows GP)
+  'ly_my0jcblx_21ez', // verdant (Austin Marvin)
+  'ly_my0jkc7j_3ysp', // lumiere (Aline)
+  'ly_my0jtf9l_saw5', // vanguard (Huus GR)
+  'ly_my0jwxq1_2snz', // torovolt (Bull Race)
+  'ly_my0k3ss6_d7xx', // grove (Winston Racing)
+  'ly_my0k962a_fmwh', // krypton (Alvis)
+]);
+
+export function isLockedNoseTipLayer(layer: Pick<LiveryLayer, 'id'> | null | undefined): boolean {
+  return Boolean(layer && LOCKED_NOSE_TIP_LAYER_IDS.has(layer.id));
+}
 
 export function sanitizeLiveryLayers(raw: unknown): LiveryLayer[] {
   if (!Array.isArray(raw)) return [];
@@ -1489,14 +1506,14 @@ export function resetTeamsInStorage(): TeamConfig[] {
 export function loadSelectedTeamIndex(): number {
   try {
     const raw = localStorage.getItem(SELECTED_TEAM_STORAGE_KEY);
-    if (raw === null) return 9;
+    if (raw === null) return 0;
     const parsed = Number(raw);
     if (Number.isInteger(parsed) && parsed >= 0 && parsed < DEFAULT_TEAMS.length) {
       return parsed;
     }
-    return 9;
+    return 0;
   } catch {
-    return 9;
+    return 0;
   }
 }
 

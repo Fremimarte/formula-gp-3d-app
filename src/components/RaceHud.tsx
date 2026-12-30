@@ -1,10 +1,24 @@
 import { CloudRain, Droplets, Pause, Video } from 'lucide-react';
-import { memo, useMemo } from 'react';
+import { memo, useEffect, useMemo, useRef } from 'react';
 import { getTireCompound, TIRE_COMPOUNDS } from '../data/tires';
 import { MinimapPoint } from '../game/track';
 import { TranslationDict } from '../i18n/translations';
-import { CameraMode, DrsMode, RaceSessionType, RaceTelemetry, TireCompoundId } from '../types/game';
+import {
+  CameraMode,
+  DrsMode,
+  PitStopMode,
+  PitTireCorner,
+  RaceSessionType,
+  RaceTelemetry,
+  TireCompoundId,
+} from '../types/game';
+import { CountryFlag } from './CountryFlag';
+import { ManualPitStopOverlay } from './ManualPitStopOverlay';
 import { getTireCompoundLabel, TireBadgeIcon } from './TireBadgeIcon';
+
+export interface StartLightsSyncTarget {
+  update: (visible: boolean, litCount: number, seqTimestampMs?: number) => void;
+}
 
 interface RaceHudProps {
   telemetry: RaceTelemetry;
@@ -12,11 +26,19 @@ interface RaceHudProps {
   targetLapMs?: number | null;
   minimapPath: MinimapPoint[];
   cameraMode: CameraMode;
-  rearViewActive: boolean;
+  rearViewBtnRef: React.MutableRefObject<HTMLButtonElement | null>;
   drsMode: DrsMode;
   pendingPitCompound: TireCompoundId;
+  pitStopMode?: PitStopMode;
+  manualPitPhase?: 'select' | 'changing' | 'done';
+  manualPitChanged?: PitTireCorner[];
+  manualPitActiveTire?: PitTireCorner | null;
+  manualPitDoneMs?: number | null;
+  startLightsSyncRef?: React.MutableRefObject<StartLightsSyncTarget | null>;
   t: TranslationDict;
   onSelectPitCompound: (compound: TireCompoundId) => void;
+  onConfirmManualPit?: () => void;
+  onManualPitTireClick?: (corner: PitTireCorner) => void;
   onCycleCamera: () => void;
   onRearViewPointerDown: (pointerId: number) => void;
   onRearViewPointerUp: (pointerId: number) => void;
@@ -71,18 +93,68 @@ export const RaceHud = memo(function RaceHud({
   targetLapMs = null,
   minimapPath,
   cameraMode,
-  rearViewActive,
+  rearViewBtnRef,
   drsMode,
   pendingPitCompound,
+  pitStopMode = 'auto',
+  manualPitPhase = 'select',
+  manualPitChanged = [],
+  manualPitActiveTire = null,
+  manualPitDoneMs = null,
   t,
   onSelectPitCompound,
+  onConfirmManualPit,
+  onManualPitTireClick,
   onCycleCamera,
   onRearViewPointerDown,
   onRearViewPointerUp,
   onToggleDrs,
   onPause,
   onSkipFormation,
+  startLightsSyncRef,
 }: RaceHudProps) {
+  const lightsContainerRef = useRef<HTMLDivElement | null>(null);
+  const lightBulbRefs = useRef<Array<HTMLSpanElement | null>>([null, null, null, null, null]);
+  const lastAppliedVisibleRef = useRef<boolean | null>(null);
+  const lastAppliedLitCountRef = useRef<number>(-99);
+
+  useEffect(() => {
+    if (!startLightsSyncRef) return;
+    const target: StartLightsSyncTarget = {
+      update(visible: boolean, litCount: number) {
+        if (
+          lastAppliedVisibleRef.current === visible &&
+          lastAppliedLitCountRef.current === litCount
+        ) {
+          return;
+        }
+        lastAppliedVisibleRef.current = visible;
+        lastAppliedLitCountRef.current = litCount;
+        const container = lightsContainerRef.current;
+        if (container) {
+          container.style.display = visible ? 'flex' : 'none';
+        }
+        const bulbs = lightBulbRefs.current;
+        for (let i = 0; i < 5; i++) {
+          const el = bulbs[i];
+          if (!el) continue;
+          const lit = visible && i < litCount;
+          el.style.backgroundColor = lit ? '#dc2626' : 'rgba(63, 63, 70, 0.8)';
+          el.style.borderColor = lit ? '#fca5a5' : '#71717a';
+          el.style.boxShadow = lit ? '0 0 18px rgba(239,68,68,0.85)' : 'none';
+        }
+      },
+    };
+    startLightsSyncRef.current = target;
+    return () => {
+      if (startLightsSyncRef.current === target) {
+        startLightsSyncRef.current = null;
+      }
+      lastAppliedVisibleRef.current = null;
+      lastAppliedLitCountRef.current = -99;
+    };
+  }, [startLightsSyncRef]);
+
   const { standings, position, totalCars, lap, totalLaps } = telemetry;
   const isFormation = telemetry.phase === 'formation';
   const isTimeTrial = sessionType === 'timeTrial';
@@ -187,8 +259,10 @@ export const RaceHud = memo(function RaceHud({
 
             {/* Rearview Mirror Button (beside T-CAM) */}
             <button
+              ref={rearViewBtnRef}
               type="button"
               tabIndex={-1}
+              data-active="false"
               style={NO_TOUCH_STYLE}
               onPointerDown={(e) => {
                 e.preventDefault();
@@ -205,13 +279,9 @@ export const RaceHud = memo(function RaceHud({
               }}
               onContextMenu={(e) => e.preventDefault()}
               aria-label={t.rearViewLabel}
-              aria-pressed={rearViewActive}
+              aria-pressed={false}
               title={t.rearViewLabel}
-              className={`pointer-events-auto touch-none select-none flex items-center justify-center px-2 sm:px-2.5 py-1 sm:py-1.5 rounded border transition-colors ${
-                rearViewActive
-                  ? 'bg-cyan-400 border-cyan-200 text-slate-950 shadow-[0_0_12px_rgba(34,211,238,0.65)]'
-                  : 'bg-black/65 hover:bg-black/80 border-white/15 text-white'
-              }`}
+              className="pointer-events-auto touch-none select-none flex items-center justify-center px-2 sm:px-2.5 py-1 sm:py-1.5 rounded border bg-black/65 hover:bg-black/80 border-white/15 text-white data-[active=true]:bg-cyan-400 data-[active=true]:border-cyan-200 data-[active=true]:text-slate-950 data-[active=true]:shadow-[0_0_12px_rgba(34,211,238,0.65)]"
             >
               <RearviewMirrorIcon className="w-4 h-3.5 sm:w-5 sm:h-4 pointer-events-none" />
             </button>
@@ -328,8 +398,70 @@ export const RaceHud = memo(function RaceHud({
           </div>
         </div>
 
+        {/* Top-Center (Fixed True Horizontal Center): AI Winner Plate */}
+        {!isTimeTrial && !isQualifying && telemetry.aiWinner && (
+          <div
+            role="status"
+            aria-live="polite"
+            className="winner-banner-in pointer-events-none fixed top-2 sm:top-3.5 left-1/2 z-20 flex items-center winner-plate-carbon border border-white/25 rounded-md overflow-hidden shadow-[0_6px_18px_rgba(0,0,0,0.48)]"
+          >
+            {/* Subtle orange/amber top accent strip matching the reference HUD plate */}
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute top-0 left-0 right-0 h-[2px] bg-gradient-to-r from-[#d96926] via-[#f2873d] to-[#c4521c]"
+            />
+
+            {/* Integrated faded checkered pattern at right corner */}
+            <span
+              aria-hidden="true"
+              className="pointer-events-none absolute inset-y-0 right-0 w-12 sm:w-16 winner-checkered-fade"
+            />
+
+            <div className="relative z-10 flex items-center gap-2 sm:gap-2.5 pl-2.5 pr-4 sm:pl-3 sm:pr-5 py-1.5 sm:py-2 whitespace-nowrap">
+              {/* Tilted black-and-white checkered racing flag */}
+              <svg
+                viewBox="0 0 28 24"
+                aria-hidden="true"
+                className="w-6 h-5 sm:w-7 sm:h-6 shrink-0 drop-shadow-[0_1px_2px_rgba(0,0,0,0.65)]"
+              >
+                <line
+                  x1="3.2"
+                  y1="22.5"
+                  x2="9.2"
+                  y2="3"
+                  stroke="#f1f5f9"
+                  strokeWidth="1.9"
+                  strokeLinecap="round"
+                />
+                <g transform="translate(8.5, 2) rotate(16)">
+                  <rect x="0" y="0" width="16" height="12" rx="0.8" fill="#0f172a" stroke="#e2e8f0" strokeWidth="0.9" />
+                  <rect x="0" y="0" width="4" height="4" fill="#f8fafc" />
+                  <rect x="8" y="0" width="4" height="4" fill="#f8fafc" />
+                  <rect x="4" y="4" width="4" height="4" fill="#f8fafc" />
+                  <rect x="12" y="4" width="4" height="4" fill="#f8fafc" />
+                  <rect x="0" y="8" width="4" height="4" fill="#f8fafc" />
+                  <rect x="8" y="8" width="4" height="4" fill="#f8fafc" />
+                </g>
+              </svg>
+
+              <span className="font-display text-xs sm:text-sm font-bold tracking-[0.06em] uppercase text-white leading-none">
+                {t.winnerBannerLabel}:
+              </span>
+              <CountryFlag
+                code={telemetry.aiWinner.flagCode}
+                size="sm"
+                className="rounded-[2px] shadow-[0_1px_2px_rgba(0,0,0,0.6)] ring-1 ring-white/25 shrink-0"
+              />
+              <span className="font-display text-xs sm:text-sm font-bold tracking-[0.06em] uppercase text-white leading-none">
+                {telemetry.aiWinner.lastName}
+              </span>
+            </div>
+          </div>
+        )}
+
         {/* Top-Center: Formation Lap / 5 Red Start Lights / Launch Feedback / Pit Banner */}
-        <div className="flex flex-col items-center pt-0.5 sm:pt-1">
+        <div className="flex flex-col items-center pt-0.5 sm:pt-1 gap-1">
+
           {isFormation && (
             <div className="flex flex-col items-center gap-1 bg-black/78 border border-amber-400/35 rounded-lg px-2.5 sm:px-3.5 py-1.5 shadow-xl max-w-[340px] sm:max-w-none">
               <div className="flex items-center gap-1.5 sm:gap-2 flex-nowrap">
@@ -399,23 +531,29 @@ export const RaceHud = memo(function RaceHud({
             </div>
           )}
 
-          {telemetry.phase === 'countdown' && (
-            <div className="flex items-center gap-1.5 sm:gap-2.5 px-3 sm:px-4 py-1.5 sm:py-2 rounded-full bg-black/70 border border-white/15">
-              {[1, 2, 3, 4, 5].map((num) => {
-                const lit = telemetry.lightsCount >= num;
-                return (
-                  <span
-                    key={num}
-                    className={`w-5 h-5 sm:w-8 sm:h-8 rounded-full border-2 transition-colors ${
-                      lit
-                        ? 'bg-red-600 border-red-300 shadow-[0_0_18px_rgba(239,68,68,0.85)]'
-                        : 'bg-zinc-700/80 border-zinc-500'
-                    }`}
-                  />
-                );
-              })}
-            </div>
-          )}
+          <div
+            ref={lightsContainerRef}
+            style={{ display: telemetry.phase === 'countdown' ? 'flex' : 'none' }}
+            className="items-center gap-1.5 sm:gap-2.5 px-3 sm:px-4 py-1.5 sm:py-2 rounded-full bg-black/70 border border-white/15"
+          >
+            {[1, 2, 3, 4, 5].map((num, idx) => {
+              const lit = telemetry.phase === 'countdown' && telemetry.lightsCount >= num;
+              return (
+                <span
+                  key={num}
+                  ref={(node) => {
+                    lightBulbRefs.current[idx] = node;
+                  }}
+                  style={{
+                    backgroundColor: lit ? '#dc2626' : 'rgba(63, 63, 70, 0.8)',
+                    borderColor: lit ? '#fca5a5' : '#71717a',
+                    boxShadow: lit ? '0 0 18px rgba(239,68,68,0.85)' : 'none',
+                  }}
+                  className="w-5 h-5 sm:w-8 sm:h-8 rounded-full border-2 transition-none"
+                />
+              );
+            })}
+          </div>
 
           {launchBanner && (
             <div
@@ -441,73 +579,104 @@ export const RaceHud = memo(function RaceHud({
             </div>
           )}
 
-          {telemetry.phase === 'racing' && telemetry.pitState !== 'track' && (
-            <div className="flex flex-col items-center gap-1 bg-black/82 border border-white/20 rounded-lg px-2.5 sm:px-3.5 py-1.5 shadow-xl">
-              <span
-                className={`px-2 py-0.5 rounded font-display tabular-nums text-[10px] sm:text-xs font-bold tracking-wider uppercase ${
-                  telemetry.pitState === 'servicing'
-                    ? 'bg-emerald-500 text-slate-950'
-                    : telemetry.pitState === 'released'
-                    ? 'bg-cyan-400 text-slate-950'
-                    : 'bg-amber-400 text-slate-950'
-                }`}
-              >
-                {telemetry.pitState === 'servicing'
-                  ? `${t.pitServicing} · ${(telemetry.pitTimerMs / 1000).toFixed(1)}s`
-                  : telemetry.pitState === 'released'
-                  ? `${t.pitExitGo} · ${telemetry.pitSpeedLimitKph} ${t.kphLabel}`
-                  : `${t.pitLimiter} · ${telemetry.pitSpeedLimitKph} ${t.kphLabel}`}
-              </span>
-
-              {telemetry.pitState === 'limiter' && (
-                <span className="text-[9px] sm:text-[10px] font-display font-semibold tracking-wider text-white/80 uppercase">
-                  {t.pitBoxPrompt}
-                </span>
-              )}
-
-              {showPitTireSelector && (
-                <div
-                  style={NO_TOUCH_STYLE}
-                  className="pointer-events-auto touch-none select-none flex flex-col items-center gap-1 pt-0.5"
+          {telemetry.phase === 'racing' &&
+            telemetry.pitState !== 'track' &&
+            !(telemetry.pitState === 'servicing' && pitStopMode === 'manual') && (
+              <div className="flex flex-col items-center gap-1 bg-black/82 border border-white/20 rounded-lg px-2.5 sm:px-3.5 py-1.5 shadow-xl">
+                <span
+                  className={`px-2 py-0.5 rounded font-display tabular-nums text-[10px] sm:text-xs font-bold tracking-wider uppercase ${
+                    telemetry.pitState === 'servicing'
+                      ? 'bg-emerald-500 text-slate-950'
+                      : telemetry.pitState === 'released'
+                      ? 'bg-cyan-400 text-slate-950'
+                      : 'bg-amber-400 text-slate-950'
+                  }`}
                 >
-                  <span className="text-[8.5px] sm:text-[9.5px] font-display font-semibold tracking-wider text-white/75 uppercase">
-                    {t.pitSelectTire}
+                  {telemetry.pitState === 'servicing'
+                    ? `${t.pitServicing} · ${(telemetry.pitTimerMs / 1000).toFixed(1)}s`
+                    : telemetry.pitState === 'released'
+                    ? `${t.pitExitGo} · ${telemetry.pitSpeedLimitKph} ${t.kphLabel}`
+                    : `${t.pitLimiter} · ${telemetry.pitSpeedLimitKph} ${t.kphLabel}`}
+                </span>
+
+                {telemetry.pitState === 'limiter' && (
+                  <span className="text-[9px] sm:text-[10px] font-display font-semibold tracking-wider text-white/80 uppercase">
+                    {t.pitBoxPrompt}
                   </span>
-                  <div className="grid grid-cols-5 gap-1">
-                    {TIRE_COMPOUNDS.map((cmp) => {
-                      const isQueued = pendingPitCompound === cmp.id;
-                      return (
-                        <button
-                          key={cmp.id}
-                          type="button"
-                          tabIndex={-1}
-                          style={NO_TOUCH_STYLE}
-                          onPointerDown={(e) => {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            onSelectPitCompound(cmp.id);
-                          }}
-                          onClick={(e) => {
-                            if (e.detail === 0) onSelectPitCompound(cmp.id);
-                          }}
-                          onContextMenu={(e) => e.preventDefault()}
-                          aria-label={getTireCompoundLabel(cmp.id, t)}
-                          aria-pressed={isQueued}
-                          className={`touch-none select-none flex items-center justify-center p-1 sm:p-1.5 rounded border transition-colors ${
-                            isQueued
-                              ? 'bg-white/25 border-white shadow-sm'
-                              : 'bg-white/5 border-white/15 hover:bg-white/15 active:bg-white/25'
-                          }`}
-                        >
-                          <TireBadgeIcon compound={cmp} size={19} />
-                        </button>
-                      );
-                    })}
+                )}
+
+                {showPitTireSelector && (
+                  <div
+                    style={NO_TOUCH_STYLE}
+                    className="pointer-events-auto touch-none select-none flex flex-col items-center gap-1 pt-0.5"
+                  >
+                    <span className="text-[8.5px] sm:text-[9.5px] font-display font-semibold tracking-wider text-white/75 uppercase">
+                      {t.pitSelectTire}
+                    </span>
+                    <div className="grid grid-cols-5 gap-1">
+                      {TIRE_COMPOUNDS.map((cmp) => {
+                        const isQueued = pendingPitCompound === cmp.id;
+                        return (
+                          <button
+                            key={cmp.id}
+                            type="button"
+                            tabIndex={-1}
+                            style={NO_TOUCH_STYLE}
+                            onPointerDown={(e) => {
+                              e.preventDefault();
+                              e.stopPropagation();
+                              onSelectPitCompound(cmp.id);
+                            }}
+                            onClick={(e) => {
+                              if (e.detail === 0) onSelectPitCompound(cmp.id);
+                            }}
+                            onContextMenu={(e) => e.preventDefault()}
+                            aria-label={getTireCompoundLabel(cmp.id, t)}
+                            aria-pressed={isQueued}
+                            className={`touch-none select-none flex items-center justify-center p-1 sm:p-1.5 rounded border transition-colors ${
+                              isQueued
+                                ? 'bg-white/25 border-white shadow-sm'
+                                : 'bg-white/5 border-white/15 hover:bg-white/15 active:bg-white/25'
+                            }`}
+                          >
+                            <TireBadgeIcon compound={cmp} size={19} />
+                          </button>
+                        );
+                      })}
+                    </div>
                   </div>
+                )}
+              </div>
+            )}
+
+          {telemetry.phase === 'racing' &&
+            telemetry.pitState === 'servicing' &&
+            pitStopMode === 'manual' &&
+            manualPitPhase !== 'done' &&
+            onManualPitTireClick && (
+              <div className="pointer-events-none fixed inset-0 z-30 flex items-center justify-center px-3 py-2">
+                <div className="flex flex-col items-center gap-1.5 sm:gap-2.5 bg-[rgba(15,20,28,0.68)] border border-white/45 rounded-[18px] px-5 sm:px-8 py-3 sm:py-4 shadow-[0_14px_40px_rgba(0,0,0,0.42)]">
+                  <div className="flex items-center gap-2.5">
+                    <TireBadgeIcon
+                      compound={getTireCompound(pendingPitCompound)}
+                      size={22}
+                    />
+                    <span className="px-3 sm:px-4 py-0.5 sm:py-1 rounded-md bg-emerald-500 text-slate-950 font-display tabular-nums text-[11px] sm:text-[13px] font-black tracking-wide uppercase shadow-sm">
+                      {`${t.pitServicing} · ${(telemetry.pitTimerMs / 1000).toFixed(1)}s`}
+                    </span>
+                  </div>
+
+                  <ManualPitStopOverlay
+                    compound={pendingPitCompound}
+                    changedTires={manualPitChanged}
+                    activeTire={manualPitActiveTire}
+                    doneMs={manualPitDoneMs}
+                    t={t}
+                    onTireClick={onManualPitTireClick}
+                  />
                 </div>
-              )}
-            </div>
-          )}
+              </div>
+            )}
         </div>
 
         {/* Top-Right: Weather Condition (when damp/wet/raining), Lap Counter, Pause, Timing, Speed/Gear/DRS & Compact Active Tire Life */}
