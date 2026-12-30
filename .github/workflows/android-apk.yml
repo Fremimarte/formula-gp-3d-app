@@ -51,7 +51,23 @@ jobs:
             npx cap add android
           fi
           npx cap sync android
+      - name: Apply launcher icon from public
+        run: |
+          python3 - <<'EOF'
+          import pathlib, shutil
 
+          src = pathlib.Path("public/pwa-512x512.png")
+          if not src.exists():
+              src = pathlib.Path("public/pwa-maskable-512x512.png")
+
+          res = pathlib.Path("android/app/src/main/res")
+          if src.exists() and res.exists():
+              for mipmap_dir in res.glob("mipmap-*"):
+                  for name in ("ic_launcher.png", "ic_launcher_round.png", "ic_launcher_foreground.png"):
+                      dst = mipmap_dir / name
+                      if dst.exists():
+                          shutil.copyfile(src, dst)
+          EOF
       - name: Force landscape & fullscreen config
         run: |
           python3 - <<'EOF'
