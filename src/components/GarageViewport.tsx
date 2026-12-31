@@ -79,6 +79,8 @@ interface GarageViewportProps {
     options?: { recordHistory?: boolean; coalesceKey?: string }
   ) => void;
   onRegisterPlacementResolver?: (resolver: (() => CameraPlacementTarget) | null) => void;
+  idleAfterWarmup?: boolean;
+  onReady?: () => void;
 }
 
 function createConcreteFloorTexture(maxAnisotropy: number): THREE.CanvasTexture {
@@ -510,6 +512,8 @@ export function GarageViewport({
   onSelectLayer,
   onPatchLayer,
   onRegisterPlacementResolver,
+  idleAfterWarmup = false,
+  onReady,
 }: GarageViewportProps) {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const carRigRef = useRef<CarRig | null>(null);
@@ -531,6 +535,8 @@ export function GarageViewport({
   const onSelectLayerRef = useRef(onSelectLayer);
   const onPatchLayerRef = useRef(onPatchLayer);
   const onRegisterPlacementResolverRef = useRef(onRegisterPlacementResolver);
+  const idleAfterWarmupRef = useRef(idleAfterWarmup);
+  const onReadyRef = useRef(onReady);
   const resumeLoopRef = useRef<(() => void) | null>(null);
   const refreshGarageRef = useRef<((forceRebuildEnv?: boolean) => void) | null>(null);
   const prevPausedRef = useRef(paused);
@@ -589,6 +595,8 @@ export function GarageViewport({
   onSelectLayerRef.current = onSelectLayer;
   onPatchLayerRef.current = onPatchLayer;
   onRegisterPlacementResolverRef.current = onRegisterPlacementResolver;
+  idleAfterWarmupRef.current = idleAfterWarmup;
+  onReadyRef.current = onReady;
 
   useEffect(() => {
     if (liveryEditorActive) {
@@ -676,6 +684,12 @@ export function GarageViewport({
       resumeLoopRef.current?.();
     }
   }, [paused]);
+
+  useEffect(() => {
+    if (!idleAfterWarmup && !pausedRef.current) {
+      resumeLoopRef.current?.();
+    }
+  }, [idleAfterWarmup]);
 
   useEffect(() => {
     teamRef.current = team;
@@ -1493,7 +1507,15 @@ export function GarageViewport({
           rebuildLiveryTextTextures();
           if (!contextLost) {
             carRigRef.current?.refreshTextures(teamRef.current, driverRef.current);
-            if (!pausedRef.current) {
+            if (idleAfterWarmupRef.current) {
+              try {
+                carRig.root.updateMatrixWorld(true);
+                camera.updateMatrixWorld(true);
+                renderer.render(scene, camera);
+              } catch {
+                // ignore warmup font refresh render error
+              }
+            } else if (!pausedRef.current) {
               resumeLoopRef.current?.();
             }
           }
@@ -2780,6 +2802,7 @@ export function GarageViewport({
     let lastAppliedGaragePr = renderer.getPixelRatio();
     let lastAppliedGarageShadows = !isSoftwareGl;
     let lastGarageTickMs = 0;
+    let firstFrameReadySignaled = false;
 
     const tick = () => {
       if (disposed) return;
@@ -2914,6 +2937,14 @@ export function GarageViewport({
         camera.updateMatrixWorld(true);
         renderer.render(scene, camera);
         updateGizmoOverlay();
+        if (!firstFrameReadySignaled) {
+          firstFrameReadySignaled = true;
+          onReadyRef.current?.();
+        }
+        if (idleAfterWarmupRef.current) {
+          loopRunning = false;
+          return;
+        }
       } catch (err) {
         console.error('Garage render tick error:', err);
       }

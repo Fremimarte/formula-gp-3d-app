@@ -2814,9 +2814,14 @@ if (uHasLivery > 0.5 && vLiveryMask > 0.5) {
       ) {
         currentDriverNumber = nextNum;
         if (nextNumTex) {
+          const prevHadMap = Boolean(numberMat.map);
           numberMat.map = nextNumTex;
-          nextNumTex.needsUpdate = true;
-          numberMat.needsUpdate = true;
+          if (!isTextureCanvasReady(nextNumTex)) {
+            nextNumTex.needsUpdate = true;
+          }
+          if (!prevHadMap) {
+            numberMat.needsUpdate = true;
+          }
         }
       }
     },

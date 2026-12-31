@@ -2,47 +2,89 @@ import { useEffect, useRef, useState } from 'react';
 
 interface IntroSplashScreenProps {
   loadingText: string;
+  isSceneReady?: boolean;
+  minDurationMs?: number;
+  fallbackTimeoutMs?: number;
+  onReveal?: () => void;
   onComplete: () => void;
 }
 
-export function IntroSplashScreen({ loadingText, onComplete }: IntroSplashScreenProps) {
+export function IntroSplashScreen({
+  loadingText,
+  isSceneReady = true,
+  minDurationMs = 10000,
+  fallbackTimeoutMs = 16000,
+  onReveal,
+  onComplete,
+}: IntroSplashScreenProps) {
   const [barFilled, setBarFilled] = useState(false);
   const [fadingOut, setFadingOut] = useState(false);
+  const onRevealRef = useRef(onReveal);
   const onCompleteRef = useRef(onComplete);
+  const minElapsedRef = useRef(false);
+  const readyRef = useRef(isSceneReady);
+  const finishingRef = useRef(false);
+  const fadeDoneTimerRef = useRef<number | null>(null);
+
+  onRevealRef.current = onReveal;
   onCompleteRef.current = onComplete;
 
-  useEffect(() => {
+  const triggerFinishRef = useRef<() => void>(() => {});
+  triggerFinishRef.current = () => {
+    if (finishingRef.current) return;
+    finishingRef.current = true;
     const prefersReducedMotion =
       typeof window !== 'undefined' &&
       window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    const fadeDurationMs = prefersReducedMotion ? 100 : 400;
 
+    onRevealRef.current?.();
+    setFadingOut(true);
+    fadeDoneTimerRef.current = window.setTimeout(() => {
+      onCompleteRef.current();
+    }, fadeDurationMs);
+  };
+
+  useEffect(() => {
+    readyRef.current = isSceneReady;
+    if (isSceneReady && minElapsedRef.current && !finishingRef.current) {
+      triggerFinishRef.current();
+    }
+  }, [isSceneReady]);
+
+  useEffect(() => {
     const rafId = requestAnimationFrame(() => {
       setBarFilled(true);
     });
 
-    const fadeMs = prefersReducedMotion ? 7900 : 7600;
-    const doneMs = 8000;
+    const minTimer = window.setTimeout(() => {
+      minElapsedRef.current = true;
+      if (readyRef.current) {
+        triggerFinishRef.current();
+      }
+    }, minDurationMs);
 
-    const fadeTimer = window.setTimeout(() => {
-      setFadingOut(true);
-    }, fadeMs);
-
-    const completeTimer = window.setTimeout(() => {
-      onCompleteRef.current();
-    }, doneMs);
+    const safeFallbackMs = Math.max(minDurationMs + 1000, fallbackTimeoutMs);
+    const fallbackTimer = window.setTimeout(() => {
+      triggerFinishRef.current();
+    }, safeFallbackMs);
 
     return () => {
       cancelAnimationFrame(rafId);
-      window.clearTimeout(fadeTimer);
-      window.clearTimeout(completeTimer);
+      window.clearTimeout(minTimer);
+      window.clearTimeout(fallbackTimer);
+      if (fadeDoneTimerRef.current !== null) {
+        window.clearTimeout(fadeDoneTimerRef.current);
+        fadeDoneTimerRef.current = null;
+      }
     };
-  }, []);
+  }, [minDurationMs, fallbackTimeoutMs]);
 
   return (
     <div
       aria-label="Fremigames"
-      className={`relative w-full h-full select-none flex flex-col items-center justify-center bg-[#16191d] bg-[radial-gradient(circle_at_50%_44%,#22262b_0%,#171a1e_52%,#101215_100%)] transition-opacity duration-400 ${
-        fadingOut ? 'opacity-0' : 'opacity-100'
+      className={`absolute inset-0 z-50 w-full h-full select-none flex flex-col items-center justify-center bg-[#16191d] bg-[radial-gradient(circle_at_50%_44%,#22262b_0%,#171a1e_52%,#101215_100%)] transition-opacity duration-400 ${
+        fadingOut ? 'opacity-0 pointer-events-none' : 'opacity-100'
       }`}
     >
       {/* Centered Studio Emblem & Wordmark */}
@@ -65,7 +107,7 @@ export function IntroSplashScreen({ loadingText, onComplete }: IntroSplashScreen
       <div className="absolute bottom-6 sm:bottom-8 inset-x-0 flex flex-col items-center">
         <div className="w-32 sm:w-40 h-[3px] rounded-full bg-white/15 overflow-hidden">
           <div
-            className={`h-full rounded-full bg-[#e2e8f0] transition-[width] duration-[7500ms] ease-out ${
+            className={`h-full rounded-full bg-[#e2e8f0] transition-[width] duration-[9500ms] ease-out ${
               barFilled ? 'w-full' : 'w-0'
             }`}
           />

@@ -349,6 +349,11 @@ export default function App() {
   const [viewportKey, setViewportKey] = useState(1);
   const [raceSceneReady, setRaceSceneReady] = useState(false);
   const raceSceneReadyRef = useRef(false);
+  const [lobbySceneReady, setLobbySceneReady] = useState(false);
+  const [introOverlayVisible, setIntroOverlayVisible] = useState(true);
+  const handleLobbySceneReady = useCallback(() => {
+    setLobbySceneReady(true);
+  }, []);
   const [paused, setPaused] = useState(false);
   const [showTcamEditor, setShowTcamEditor] = useState(false);
   const [showPhotoMode, setShowPhotoMode] = useState(false);
@@ -2451,15 +2456,28 @@ export default function App() {
         }
       >
         {/* ==================== FREMIGAMES INTRO PRESENTATION ==================== */}
-        {screen === 'intro' && (
+        {introOverlayVisible && (
           <IntroSplashScreen
             loadingText={t.loadingLabel}
-            onComplete={() => setScreen('garage')}
+            isSceneReady={lobbySceneReady}
+            minDurationMs={10000}
+            fallbackTimeoutMs={16000}
+            onReveal={() => {
+              if (screenRef.current === 'intro') {
+                setScreen('garage');
+              }
+            }}
+            onComplete={() => {
+              setIntroOverlayVisible(false);
+              if (screenRef.current === 'intro') {
+                setScreen('garage');
+              }
+            }}
           />
         )}
 
         {/* ==================== GARAGE / MAIN MENU / DEDICATED SCREENS ==================== */}
-        {screen === 'garage' && (
+        {(screen === 'intro' || screen === 'garage') && (
           <div className="relative w-full h-full">
             <SceneErrorBoundary
               fallbackTitle={t.garageTitle}
@@ -2475,6 +2493,8 @@ export default function App() {
                 graphics={settings.graphics}
                 isCssRotated={isPortrait}
                 paused={garageViewportPaused}
+                idleAfterWarmup={screen === 'intro'}
+                onReady={handleLobbySceneReady}
                 liveryEditorActive={activeMenuTab === 'garage' && liveryEditorActive}
                 garagePanelCollapsed={garagePanelCollapsed}
                 cameraPanMode={cameraPanMode}
@@ -2488,8 +2508,8 @@ export default function App() {
               />
             </SceneErrorBoundary>
 
-            {/* MAIN MENU OVERLAY (only shown when activeMenuTab === null) */}
-            {activeMenuTab === null && (
+            {/* MAIN MENU OVERLAY (only shown when screen === 'garage' && activeMenuTab === null) */}
+            {screen === 'garage' && activeMenuTab === null && (
               <>
                 {/* Left Sidebar — scrollable & compact on low-height landscape viewports (including CSS-rotated portrait) so nothing is hidden below AJUSTES */}
                 <aside
