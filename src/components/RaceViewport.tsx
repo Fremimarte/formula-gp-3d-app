@@ -5,6 +5,7 @@ import {
   createF1CarRig,
   CarRig,
   markSharedCarTexturesDirty,
+  setCarTextureAnisotropy,
   setF1RainLightLit,
 } from '../game/carModel';
 import { markAllLiveryTexturesDirty } from '../game/liveryCanvas';
@@ -1102,6 +1103,7 @@ export const RaceViewport = memo(function RaceViewport({
       loadTiming.dataMs = Math.round(nowPerf() - dataStartMs);
 
       const maxAniso = activeRenderer.capabilities.getMaxAnisotropy();
+      setCarTextureAnisotropy(maxAniso);
       const geoStartMs = nowPerf();
       const acquiredTrack = acquireCachedCircuitTrack(
         settingsRef.current.circuitId,

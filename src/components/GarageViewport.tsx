@@ -1,11 +1,12 @@
-import { useEffect, useRef } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import * as THREE from 'three';
-import { isLockedNoseTipLayer } from '../data/teams';
+import { DEFAULT_TEAMS, isLockedNoseTipLayer } from '../data/teams';
 import {
   createF1CarRig,
   CarRig,
   markSharedCarTexturesDirty,
   rebuildSharedNumberTextures,
+  setCarTextureAnisotropy,
   setF1RainLightLit,
 } from '../game/carModel';
 import {
@@ -81,6 +82,7 @@ interface GarageViewportProps {
   onRegisterPlacementResolver?: (resolver: (() => CameraPlacementTarget) | null) => void;
   idleAfterWarmup?: boolean;
   onReady?: () => void;
+  onInitError?: () => void;
 }
 
 function createConcreteFloorTexture(maxAnisotropy: number): THREE.CanvasTexture {
@@ -514,7 +516,9 @@ export function GarageViewport({
   onRegisterPlacementResolver,
   idleAfterWarmup = false,
   onReady,
+  onInitError,
 }: GarageViewportProps) {
+  const [hasFirstFrame, setHasFirstFrame] = useState(false);
   const mountRef = useRef<HTMLDivElement | null>(null);
   const carRigRef = useRef<CarRig | null>(null);
   const teamRef = useRef(team);
@@ -537,6 +541,7 @@ export function GarageViewport({
   const onRegisterPlacementResolverRef = useRef(onRegisterPlacementResolver);
   const idleAfterWarmupRef = useRef(idleAfterWarmup);
   const onReadyRef = useRef(onReady);
+  const onInitErrorRef = useRef(onInitError);
   const resumeLoopRef = useRef<(() => void) | null>(null);
   const refreshGarageRef = useRef<((forceRebuildEnv?: boolean) => void) | null>(null);
   const prevPausedRef = useRef(paused);
@@ -597,6 +602,7 @@ export function GarageViewport({
   onRegisterPlacementResolverRef.current = onRegisterPlacementResolver;
   idleAfterWarmupRef.current = idleAfterWarmup;
   onReadyRef.current = onReady;
+  onInitErrorRef.current = onInitError;
 
   useEffect(() => {
     if (liveryEditorActive) {
@@ -719,6 +725,7 @@ export function GarageViewport({
       );
     } catch (err) {
       console.error('Garage WebGL init failed:', err);
+      onInitErrorRef.current?.();
       return;
     }
     container.appendChild(renderer.domElement);
@@ -764,6 +771,7 @@ export function GarageViewport({
     let envTex = applyRoomEnvironment(scene, renderer);
     scene.environmentIntensity = 0.38;
     const maxAniso = renderer.capabilities.getMaxAnisotropy?.() ?? 4;
+    setCarTextureAnisotropy(maxAniso);
 
     const disposeGeos: THREE.BufferGeometry[] = [];
     const disposeMats: THREE.Material[] = [];
@@ -1401,18 +1409,35 @@ export function GarageViewport({
     fgWheel.add(fgTire, fgRim, fgStripe);
     scene.add(fgWheel);
 
-    // Hero F1 Car centered inside the red/white floor pit box (x = 0 projects centered in the free viewport)
+    // Hero F1 Car centered inside the red/white floor pit box (with safe fallback car if active team asset fails)
     const shadowTex = trackTex(createContactShadowTexture());
-    const carRig = createF1CarRig(
-      teamRef.current,
-      driverRef.current,
-      shadowTex,
-      !isSoftwareGl,
-      false,
-      tireCompoundRef.current,
-      haloEnabledRef.current,
-      mirrorsEnabledRef.current
-    );
+    let carRig: CarRig;
+    try {
+      carRig = createF1CarRig(
+        teamRef.current,
+        driverRef.current,
+        shadowTex,
+        !isSoftwareGl,
+        false,
+        tireCompoundRef.current,
+        haloEnabledRef.current,
+        mirrorsEnabledRef.current
+      );
+    } catch (carErr) {
+      console.warn('Garage active car rig failed, using fallback car:', carErr);
+      const fallbackTeam = DEFAULT_TEAMS[0];
+      const fallbackDriver = fallbackTeam.drivers[0];
+      carRig = createF1CarRig(
+        fallbackTeam,
+        fallbackDriver,
+        shadowTex,
+        !isSoftwareGl,
+        false,
+        'medium',
+        true,
+        true
+      );
+    }
     carRig.root.position.set(0, 0, 0.22);
     carRig.root.rotation.y = currentYawRef.current;
     scene.add(carRig.root);
@@ -2937,8 +2962,9 @@ export function GarageViewport({
         camera.updateMatrixWorld(true);
         renderer.render(scene, camera);
         updateGizmoOverlay();
-        if (!firstFrameReadySignaled) {
+        if (!firstFrameReadySignaled && !renderer.getContext().isContextLost()) {
           firstFrameReadySignaled = true;
+          setHasFirstFrame(true);
           onReadyRef.current?.();
         }
         if (idleAfterWarmupRef.current) {
@@ -2947,6 +2973,9 @@ export function GarageViewport({
         }
       } catch (err) {
         console.error('Garage render tick error:', err);
+        if (!firstFrameReadySignaled) {
+          onInitErrorRef.current?.();
+        }
       }
 
       if (isSoftwareGl) {
@@ -3018,7 +3047,15 @@ export function GarageViewport({
   }, []);
 
   return (
-    <div className="relative w-full h-full">
+    <div className="relative w-full h-full bg-[#16191d]">
+      {!hasFirstFrame && (
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center bg-[#16191d] bg-[radial-gradient(circle_at_50%_44%,#22262b_0%,#171a1e_55%,#101215_100%)]"
+        >
+          <span className="w-8 h-8 rounded-full border-2 border-white/15 border-t-white/80 animate-spin" />
+        </div>
+      )}
       <div
         ref={mountRef}
         className={`w-full h-full ${

@@ -223,6 +223,8 @@ export function renderLiveryCanvas(canvas: HTMLCanvasElement, layers: LiveryLaye
   const ctx = canvas.getContext('2d');
   if (!ctx) return false;
   ctx.clearRect(0, 0, LIVERY_ATLAS_SIZE, LIVERY_ATLAS_SIZE);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
   ctx.save();
   ctx.scale(LIVERY_ATLAS_SCALE, LIVERY_ATLAS_SCALE);
 
@@ -291,7 +293,8 @@ function configureLiveryTexture(texture: THREE.CanvasTexture, maxAnisotropy: num
   texture.wrapT = THREE.ClampToEdgeWrapping;
   texture.minFilter = THREE.LinearMipmapLinearFilter;
   texture.magFilter = THREE.LinearFilter;
-  texture.anisotropy = Math.min(8, maxAnisotropy);
+  texture.generateMipmaps = true;
+  texture.anisotropy = Math.min(16, Math.max(1, Math.round(maxAnisotropy || 1)));
   texture.needsUpdate = true;
 }
 
@@ -370,6 +373,11 @@ export function getLiveryTexture(
           return { texture: fbEntry.texture, hasLivery: true };
         }
       }
+    }
+    const desiredAniso = Math.min(16, Math.max(1, Math.round(maxAnisotropy || 1)));
+    if (existing.texture.anisotropy < desiredAniso) {
+      existing.texture.anisotropy = desiredAniso;
+      existing.texture.needsUpdate = true;
     }
     return { texture: existing.texture, hasLivery: true };
   }

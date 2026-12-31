@@ -350,9 +350,19 @@ export default function App() {
   const [raceSceneReady, setRaceSceneReady] = useState(false);
   const raceSceneReadyRef = useRef(false);
   const [lobbySceneReady, setLobbySceneReady] = useState(false);
+  const [lobbyInitError, setLobbyInitError] = useState(false);
   const [introOverlayVisible, setIntroOverlayVisible] = useState(true);
   const handleLobbySceneReady = useCallback(() => {
+    setLobbyInitError(false);
     setLobbySceneReady(true);
+  }, []);
+  const handleLobbyInitError = useCallback(() => {
+    setLobbyInitError(true);
+  }, []);
+  const handleRetryLobbyScene = useCallback(() => {
+    setLobbyInitError(false);
+    setLobbySceneReady(false);
+    setViewportKey((k) => k + 1);
   }, []);
   const [paused, setPaused] = useState(false);
   const [showTcamEditor, setShowTcamEditor] = useState(false);
@@ -2460,8 +2470,16 @@ export default function App() {
           <IntroSplashScreen
             loadingText={t.loadingLabel}
             isSceneReady={lobbySceneReady}
-            minDurationMs={10000}
-            fallbackTimeoutMs={16000}
+            hasInitError={lobbyInitError}
+            fallbackTimeoutMs={18000}
+            retryLabel={settings.language === 'en' ? 'RETRY' : 'REINTENTAR'}
+            continueLabel={settings.language === 'en' ? 'ENTER' : 'ENTRAR'}
+            timeoutHint={
+              settings.language === 'en'
+                ? 'The 3D view is taking longer than expected.'
+                : 'La vista 3D está tardando más de lo normal.'
+            }
+            onRetry={handleRetryLobbyScene}
             onReveal={() => {
               if (screenRef.current === 'intro') {
                 setScreen('garage');
@@ -2495,6 +2513,7 @@ export default function App() {
                 paused={garageViewportPaused}
                 idleAfterWarmup={screen === 'intro'}
                 onReady={handleLobbySceneReady}
+                onInitError={handleLobbyInitError}
                 liveryEditorActive={activeMenuTab === 'garage' && liveryEditorActive}
                 garagePanelCollapsed={garagePanelCollapsed}
                 cameraPanMode={cameraPanMode}

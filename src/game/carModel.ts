@@ -49,20 +49,29 @@ const DASH_LED_COUNT = 12;
 const DASH_GREEN_END = Math.floor(DASH_LED_COUNT / 3); // 4 green
 const DASH_RED_END = Math.floor((DASH_LED_COUNT * 2) / 3); // 4 red, remaining 4 blue
 
+let carTextureAnisotropy = 8;
+
+export function setCarTextureAnisotropy(maxAnisotropy: number): void {
+  const clamped = Math.max(1, Math.min(16, Math.round(maxAnisotropy || 1)));
+  if (clamped === carTextureAnisotropy) return;
+  carTextureAnisotropy = clamped;
+  if (sharedIdleDashTex && sharedIdleDashTex.anisotropy !== clamped) {
+    sharedIdleDashTex.anisotropy = clamped;
+    sharedIdleDashTex.needsUpdate = true;
+  }
+  sharedNumberTextures.forEach((entry) => {
+    if (entry.texture.anisotropy !== clamped) {
+      entry.texture.anisotropy = clamped;
+      entry.texture.needsUpdate = true;
+    }
+  });
+}
+
 let cachedDashScale: number | null = null;
 function getDashScale(): number {
   if (cachedDashScale !== null) return cachedDashScale;
-  if (typeof window === 'undefined') {
-    cachedDashScale = 2;
-    return cachedDashScale;
-  }
-  const isMobile =
-    Boolean(window.matchMedia?.('(pointer: coarse)').matches) ||
-    /Android|iPhone|iPad|iPod/i.test(navigator.userAgent);
-  const dpr = window.devicePixelRatio || 1;
-  cachedDashScale = isMobile
-    ? Math.min(2, Math.max(1.5, dpr))
-    : 2;
+  // Crisp 768x432 steering wheel OLED display on Android APK & desktop (single texture per player car)
+  cachedDashScale = 3;
   return cachedDashScale;
 }
 
@@ -79,6 +88,8 @@ function getSharedBaseDashCanvas(): HTMLCanvasElement | null {
   const ctx = canvas.getContext('2d');
   if (!ctx) return null;
   ctx.setTransform(scale, 0, 0, scale, 0, 0);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
 
   // Deep black OLED screen background
   ctx.fillStyle = '#05070b';
@@ -133,6 +144,8 @@ function drawWheelDashboard(
 ): void {
   const scale = getDashScale();
   ctx.setTransform(scale, 0, 0, scale, 0, 0);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
 
   const baseCanvas = getSharedBaseDashCanvas();
   if (baseCanvas) {
@@ -193,15 +206,19 @@ function getSharedIdleDashTexture(): THREE.CanvasTexture | null {
   drawWheelDashboard(ctx, 0, 0, 1, false);
   const tex = new THREE.CanvasTexture(canvas);
   tex.colorSpace = THREE.SRGBColorSpace;
-  tex.minFilter = THREE.LinearFilter;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
   tex.magFilter = THREE.LinearFilter;
-  tex.generateMipmaps = false;
+  tex.generateMipmaps = true;
+  tex.anisotropy = carTextureAnisotropy;
   sharedIdleDashTex = tex;
   return tex;
 }
 
-const NUMBER_CANVAS_W = 256;
-const NUMBER_CANVAS_H = 176;
+const NUMBER_LOGICAL_W = 256;
+const NUMBER_LOGICAL_H = 176;
+const NUMBER_CANVAS_SCALE = 2;
+const NUMBER_CANVAS_W = NUMBER_LOGICAL_W * NUMBER_CANVAS_SCALE;
+const NUMBER_CANVAS_H = NUMBER_LOGICAL_H * NUMBER_CANVAS_SCALE;
 
 interface CachedNumberEntry {
   texture: THREE.CanvasTexture;
@@ -216,9 +233,13 @@ function drawNumberCanvas(canvas: HTMLCanvasElement, num: number): boolean {
   const ctx = canvas.getContext('2d');
   if (!ctx) return false;
 
+  ctx.setTransform(NUMBER_CANVAS_SCALE, 0, 0, NUMBER_CANVAS_SCALE, 0, 0);
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+
   const text = String(num);
   const fontSize = text.length === 1 ? 148 : 138;
-  ctx.clearRect(0, 0, NUMBER_CANVAS_W, NUMBER_CANVAS_H);
+  ctx.clearRect(0, 0, NUMBER_LOGICAL_W, NUMBER_LOGICAL_H);
   ctx.font = `italic 700 ${fontSize}px "Chakra Petch", system-ui, sans-serif`;
   ctx.textAlign = 'center';
   ctx.textBaseline = 'middle';
@@ -227,10 +248,10 @@ function drawNumberCanvas(canvas: HTMLCanvasElement, num: number): boolean {
 
   ctx.strokeStyle = '#090b10';
   ctx.lineWidth = text.length === 1 ? 18 : 17;
-  ctx.strokeText(text, NUMBER_CANVAS_W * 0.48, NUMBER_CANVAS_H * 0.53);
+  ctx.strokeText(text, NUMBER_LOGICAL_W * 0.48, NUMBER_LOGICAL_H * 0.53);
 
   ctx.fillStyle = '#ffffff';
-  ctx.fillText(text, NUMBER_CANVAS_W * 0.48, NUMBER_CANVAS_H * 0.53);
+  ctx.fillText(text, NUMBER_LOGICAL_W * 0.48, NUMBER_LOGICAL_H * 0.53);
   return canvas.width > 0 && canvas.height > 0;
 }
 
@@ -252,7 +273,10 @@ function getSharedNumberTexture(rawNumber: number): THREE.CanvasTexture | null {
     if (drawNumberCanvas(canvas, num)) {
       const tex = new THREE.CanvasTexture(canvas);
       tex.colorSpace = THREE.SRGBColorSpace;
-      tex.anisotropy = 4;
+      tex.minFilter = THREE.LinearMipmapLinearFilter;
+      tex.magFilter = THREE.LinearFilter;
+      tex.generateMipmaps = true;
+      tex.anisotropy = carTextureAnisotropy;
       tex.needsUpdate = true;
       sharedNumberTextures.set(num, { texture: tex, canvas });
       return tex;
@@ -1792,7 +1816,10 @@ function getCarGeometryTemplates(): CarGeometryTemplates {
 
   const wheelBodyGeo = new THREE.ExtrudeGeometry(wheelPlateShape, {
     depth: 0.026,
-    bevelEnabled: false,
+    bevelEnabled: true,
+    bevelThickness: 0.0016,
+    bevelSize: 0.0016,
+    bevelSegments: 1,
   });
   wheelBodyGeo.translate(0, 0, -0.013);
 
@@ -1828,19 +1855,19 @@ function getCarGeometryTemplates(): CarGeometryTemplates {
   const dialXs = [-0.042, 0, 0.042];
   const dialChunks: BakedChunk[] = [
     {
-      geo: new THREE.CylinderGeometry(0.010, 0.010, 0.014, 6),
+      geo: new THREE.CylinderGeometry(0.010, 0.010, 0.014, 10),
       matrix: makeMatrix(-0.088, 0.044, 0.016, Math.PI / 2, 0, 0),
       colorHex: 0x2563eb,
     },
     {
-      geo: new THREE.CylinderGeometry(0.010, 0.010, 0.014, 6),
+      geo: new THREE.CylinderGeometry(0.010, 0.010, 0.014, 10),
       matrix: makeMatrix(0.088, 0.044, 0.016, Math.PI / 2, 0, 0),
       colorHex: 0xf97316,
     },
   ];
   for (let d = 0; d < 3; d++) {
     dialChunks.push({
-      geo: new THREE.CylinderGeometry(0.010, 0.011, 0.014, 6),
+      geo: new THREE.CylinderGeometry(0.010, 0.011, 0.014, 10),
       matrix: makeMatrix(dialXs[d], -0.042, 0.016, Math.PI / 2, 0, 0),
       colorHex: dialColors[d],
     });
@@ -2226,7 +2253,7 @@ export function createF1CarRig(
   let lastDriverConfig = driver;
   const initialLivery = getLiveryTexture(
     team.liveryLayers,
-    4,
+    carTextureAnisotropy,
     getDefaultLiveryLayers(team.id)
   );
   const liveryUniforms = {
@@ -2445,9 +2472,10 @@ if (uHasLivery > 0.5 && vLiveryMask > 0.5) {
     drawWheelDashboard(liveDashCtx, 1, 0, 1, false);
     liveDashTex = new THREE.CanvasTexture(liveDashCanvas);
     liveDashTex.colorSpace = THREE.SRGBColorSpace;
-    liveDashTex.minFilter = THREE.LinearFilter;
+    liveDashTex.minFilter = THREE.LinearMipmapLinearFilter;
     liveDashTex.magFilter = THREE.LinearFilter;
-    liveDashTex.generateMipmaps = false;
+    liveDashTex.generateMipmaps = true;
+    liveDashTex.anisotropy = carTextureAnisotropy;
     ownScreenMat = new THREE.MeshBasicMaterial({
       color: 0xffffff,
       map: liveDashTex,
@@ -2796,7 +2824,7 @@ if (uHasLivery > 0.5 && vLiveryMask > 0.5) {
       helmetMat.color.copy(saturateColor(nextDriver.helmetColor, 0.16, 0));
       const nextLivery = getLiveryTexture(
         nextTeam.liveryLayers,
-        4,
+        carTextureAnisotropy,
         getDefaultLiveryLayers(nextTeam.id)
       );
       if (liveryUniforms.uLiveryMap.value !== nextLivery.texture || !isTextureCanvasReady(liveryUniforms.uLiveryMap.value)) {
@@ -2839,7 +2867,7 @@ if (uHasLivery > 0.5 && vLiveryMask > 0.5) {
       lastDriverConfig = activeDriver;
       const refreshedLivery = getLiveryTexture(
         activeTeam.liveryLayers,
-        4,
+        carTextureAnisotropy,
         getDefaultLiveryLayers(activeTeam.id)
       );
       liveryUniforms.uLiveryMap.value = refreshedLivery.texture;
