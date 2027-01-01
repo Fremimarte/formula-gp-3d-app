@@ -4646,6 +4646,50 @@ export function invalidateBuiltTrackCache(disposeUnused = true): void {
   });
 }
 
+let sharedRacingLineDashTex: THREE.CanvasTexture | null = null;
+
+function getSharedRacingLineDashTexture(maxAnisotropy: number): THREE.CanvasTexture | null {
+  const safeAniso = Math.min(4, Math.max(1, Math.round(maxAnisotropy || 1)));
+  if (sharedRacingLineDashTex) {
+    if (sharedRacingLineDashTex.anisotropy !== safeAniso) {
+      sharedRacingLineDashTex.anisotropy = safeAniso;
+      sharedRacingLineDashTex.needsUpdate = true;
+    }
+    return sharedRacingLineDashTex;
+  }
+  if (typeof document === 'undefined') return null;
+  const w = 8;
+  const h = 64;
+  const canvas = document.createElement('canvas');
+  canvas.width = w;
+  canvas.height = h;
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return null;
+
+  // Centered dash cycle (21% gap | 58% dash | 21% gap) so adjacent instance joints always land inside a gap
+  ctx.clearRect(0, 0, w, h);
+  const grad = ctx.createLinearGradient(0, 0, 0, h);
+  grad.addColorStop(0.0, 'rgba(255,255,255,0)');
+  grad.addColorStop(0.19, 'rgba(255,255,255,0)');
+  grad.addColorStop(0.23, 'rgba(255,255,255,1)');
+  grad.addColorStop(0.77, 'rgba(255,255,255,1)');
+  grad.addColorStop(0.81, 'rgba(255,255,255,0)');
+  grad.addColorStop(1.0, 'rgba(255,255,255,0)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0, 0, w, h);
+
+  const tex = new THREE.CanvasTexture(canvas);
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.RepeatWrapping;
+  tex.minFilter = THREE.LinearMipmapLinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.generateMipmaps = true;
+  tex.anisotropy = safeAniso;
+  tex.needsUpdate = true;
+  sharedRacingLineDashTex = tex;
+  return tex;
+}
+
 export function buildCircuitTrack(
   circuitId: CircuitId,
   maxAnisotropy: number,
@@ -6803,17 +6847,30 @@ export function buildCircuitTrack(
   }
   const racingOffsets: number[] = Array.from(rlOffsets);
 
-  // Non-continuous segmented speed-colored racing line dashes visible from long distance
+  // Tightly spaced short racing-line dashes via repeating UV pattern on the SAME single InstancedMesh
+  // (keeps identical instance count, draw calls, and zero per-frame geometry updates on Android/WebView)
   const markerStep = 2;
   const markerIndices: number[] = [];
   for (let i = 0; i < SAMPLE_COUNT; i += markerStep) {
     markerIndices.push(i);
   }
 
-  const dashGeo = new THREE.PlaneGeometry(0.96, 4.1);
+  const avgSegLen = totalLength / Math.max(1, markerIndices.length);
+  const targetDashPitchM = 2.0; // ~1.16m dash + ~0.84m gap
+  const dashesPerSeg = Math.max(2, Math.round(avgSegLen / targetDashPitchM));
+
+  const dashGeo = new THREE.PlaneGeometry(0.92, 1.0);
   dashGeo.rotateX(-Math.PI / 2);
+  const dashUvAttr = dashGeo.attributes.uv as THREE.BufferAttribute;
+  for (let vi = 0; vi < dashUvAttr.count; vi++) {
+    dashUvAttr.setY(vi, dashUvAttr.getY(vi) * dashesPerSeg);
+  }
+  dashUvAttr.needsUpdate = true;
+
+  const rlDashTex = getSharedRacingLineDashTexture(maxAnisotropy);
   const racingLineMat = new THREE.MeshBasicMaterial({
     color: 0xffffff,
+    map: rlDashTex ?? undefined,
     toneMapped: false,
     fog: false,
     transparent: true,
@@ -6828,33 +6885,48 @@ export function buildCircuitTrack(
   rlInst.frustumCulled = false;
   const rlDummy = new THREE.Object3D();
   const rlColor = new THREE.Color();
+  const _rlCurr = new THREE.Vector3();
+  const _rlNext = new THREE.Vector3();
+  const _rlTang = new THREE.Vector3();
 
-  const getRacingPoint = (idx: number) => {
-    const s = samples[(idx + SAMPLE_COUNT) % SAMPLE_COUNT];
-    return s.point.clone().addScaledVector(s.right, racingOffsets[(idx + SAMPLE_COUNT) % SAMPLE_COUNT]);
+  const writeRacingPoint = (idx: number, out: THREE.Vector3) => {
+    const wrapped = (idx + SAMPLE_COUNT) % SAMPLE_COUNT;
+    const sPt = samples[wrapped];
+    out.copy(sPt.point).addScaledVector(sPt.right, racingOffsets[wrapped]);
   };
 
-  markerIndices.forEach((sampleIdx, instIdx) => {
+  for (let instIdx = 0; instIdx < markerIndices.length; instIdx++) {
+    const sampleIdx = markerIndices[instIdx];
+    const nextSampleIdx = (sampleIdx + markerStep) % SAMPLE_COUNT;
+    const midSampleIdx = (sampleIdx + (markerStep >> 1)) % SAMPLE_COUNT;
     const s = samples[sampleIdx];
-    const pPrev = getRacingPoint(sampleIdx - 1);
-    const pCurr = getRacingPoint(sampleIdx);
-    const pNext = getRacingPoint(sampleIdx + 1);
-    const rlTang = new THREE.Vector3().subVectors(pNext, pPrev).normalize();
+    const sNext = samples[nextSampleIdx];
+    const sMid = samples[midSampleIdx];
 
-    rlDummy.position.set(pCurr.x, pCurr.y + 0.045, pCurr.z);
+    writeRacingPoint(sampleIdx, _rlCurr);
+    writeRacingPoint(nextSampleIdx, _rlNext);
+    _rlTang.subVectors(_rlNext, _rlCurr);
+    const segLen = _rlTang.length() || 1;
+    _rlTang.divideScalar(segLen);
+
+    rlDummy.position.set(
+      (_rlCurr.x + _rlNext.x) * 0.5,
+      (_rlCurr.y + _rlNext.y) * 0.5 + 0.045,
+      (_rlCurr.z + _rlNext.z) * 0.5
+    );
     rlDummy.rotation.order = 'YXZ';
     rlDummy.rotation.set(
-      Math.asin(THREE.MathUtils.clamp(rlTang.y, -0.45, 0.45)),
-      Math.atan2(-rlTang.x, -rlTang.z),
-      -s.bankAngle
+      Math.asin(THREE.MathUtils.clamp(_rlTang.y, -0.45, 0.45)),
+      Math.atan2(-_rlTang.x, -_rlTang.z),
+      -(s.bankAngle + sNext.bankAngle) * 0.5
     );
-    rlDummy.scale.set(1, 1, 1);
+    rlDummy.scale.set(1, 1, segLen);
     rlDummy.updateMatrix();
     rlInst.setMatrixAt(instIdx, rlDummy.matrix);
 
-    let aheadMaxCurv = Math.abs(s.curvature);
+    let aheadMaxCurv = Math.abs(sMid.curvature);
     for (let k = 0; k <= 26; k++) {
-      const future = samples[(sampleIdx + k) % SAMPLE_COUNT];
+      const future = samples[(midSampleIdx + k) % SAMPLE_COUNT];
       const weight = 1 - k * 0.016;
       aheadMaxCurv = Math.max(aheadMaxCurv, Math.abs(future.curvature) * weight);
     }
@@ -6866,11 +6938,13 @@ export function buildCircuitTrack(
       rlColor.setHex(0x00e862); // Vivid Emerald: fast exit & straightaway
     }
     rlInst.setColorAt(instIdx, rlColor);
-  });
+  }
 
   rlInst.instanceMatrix.needsUpdate = true;
   if (rlInst.instanceColor) rlInst.instanceColor.needsUpdate = true;
   rlInst.computeBoundingSphere();
+  rlInst.matrixAutoUpdate = false;
+  rlInst.updateMatrix();
   racingLineGroup.add(rlInst);
   group.add(racingLineGroup);
   disposables.push(dashGeo, racingLineMat);
