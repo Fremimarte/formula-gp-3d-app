@@ -464,6 +464,9 @@ export const RaceViewport = memo(function RaceViewport({
   const mountRef = useRef<HTMLDivElement | null>(null);
   const singleAiLabelElRef = useRef<HTMLDivElement | null>(null);
   const closestAiLabelHandleRef = useRef<ClosestAiLabelHandle | null>(null);
+  const tcamWheelOverlayRef = useRef<HTMLDivElement | null>(null);
+  const tcamWheelGearRef = useRef<HTMLSpanElement | null>(null);
+  const tcamWheelSpeedRef = useRef<HTMLSpanElement | null>(null);
   const screenRef = useRef(screen);
   const sessionTypeRef = useRef<RaceSessionType>(sessionType);
   const startLightsSyncRefRef = useRef(startLightsSyncRef);
@@ -1871,6 +1874,25 @@ export const RaceViewport = memo(function RaceViewport({
       }
       lastAiLabelOpacity = 0;
       activeAiLabelVisible = false;
+    };
+    const _wheelCenterVec = new THREE.Vector3();
+    const _wheelLeftVec = new THREE.Vector3();
+    const _wheelRightVec = new THREE.Vector3();
+    let lastWheelOverlayVisible = false;
+    let lastWheelOverlayGear = -99;
+    let lastWheelOverlayKph = -99;
+    let lastWheelOverlayX = -9999;
+    let lastWheelOverlayY = -9999;
+    let lastWheelOverlayScale = -1;
+    let lastWheelOverlayRot = -9999;
+    let latestPlayerDashGear = 1;
+    let latestPlayerDashKph = 0;
+    const hideTcamWheelOverlay = () => {
+      const el = tcamWheelOverlayRef.current;
+      if (el && lastWheelOverlayVisible) {
+        el.style.opacity = '0';
+      }
+      lastWheelOverlayVisible = false;
     };
 
     const _projOut: ProjectPointResult = {
@@ -8560,6 +8582,8 @@ export const RaceViewport = memo(function RaceViewport({
                   )
                 : rawRpm;
 
+            latestPlayerDashGear = gear;
+            latestPlayerDashKph = kph;
             player.rig.setDashboardTelemetry(gear, kph, rpm);
 
             // Optional decoupled LAN state publish + interpolated remote peer sync (zero overhead when inactive)
@@ -8779,8 +8803,10 @@ export const RaceViewport = memo(function RaceViewport({
           }
         }
 
-        // Lightweight adaptive mobile pixelRatio governor (zero physics impact)
+        // Lightweight adaptive mobile pixelRatio governor for consistent WebView frame pacing
         if (isMobileViewport && !isSoftwareGl && !isPaused && typeof performance !== 'undefined') {
+          const activeGovernorResScale = settingsRef.current.graphics?.resolutionScale ?? 'normal';
+          const activeGovernorFpsLimit = settingsRef.current.graphics?.fpsLimit ?? 60;
           const nowMs = performance.now();
           const rawFrameMs = nowMs - lastPerfNowMs;
           lastPerfNowMs = nowMs;
@@ -8790,9 +8816,11 @@ export const RaceViewport = memo(function RaceViewport({
             const maxAllowedPr = resolveTargetPixelRatio(
               isSoftwareGl,
               isMobileViewport,
-              settingsRef.current.graphics?.resolutionScale ?? 'normal'
+              activeGovernorResScale
             );
-            if (perfFrameMsEma > 26 && lastPixelRatio > 0.875) {
+            const slowThresholdMs = activeGovernorFpsLimit === 30 ? 42 : 26;
+            const fastThresholdMs = activeGovernorFpsLimit === 30 ? 35 : 18;
+            if (perfFrameMsEma > slowThresholdMs && lastPixelRatio > 0.875) {
               perfSlowAccum += dprSec;
               perfFastAccum = 0;
               if (perfSlowAccum >= 1.4) {
@@ -8804,7 +8832,7 @@ export const RaceViewport = memo(function RaceViewport({
                   sprayMat.uniforms.uHeightHalf.value = Math.max(120, lastSizeH * nextPr * 0.5);
                 }
               }
-            } else if (perfFrameMsEma < 18 && lastPixelRatio < maxAllowedPr) {
+            } else if (perfFrameMsEma < fastThresholdMs && lastPixelRatio < maxAllowedPr) {
               perfFastAccum += dprSec;
               perfSlowAccum = 0;
               if (perfFastAccum >= 4.0) {
@@ -8845,9 +8873,13 @@ export const RaceViewport = memo(function RaceViewport({
                     const isSoloHotlap = sessionTypeRef.current !== 'race';
                     pCar.rig.setSteerAngle(0);
                     pCar.rig.setSuspensionAttitude(0, 0);
+                    const startGear = isSoloHotlap ? 6 : 1;
+                    const startKph = isSoloHotlap ? Math.round(pCar.speed * 3.6) : 0;
+                    latestPlayerDashGear = startGear;
+                    latestPlayerDashKph = startKph;
                     pCar.rig.setDashboardTelemetry(
-                      isSoloHotlap ? 6 : 1,
-                      isSoloHotlap ? Math.round(pCar.speed * 3.6) : 0,
+                      startGear,
+                      startKph,
                       isSoloHotlap ? 10500 : 4000
                     );
                   }
@@ -9022,6 +9054,86 @@ export const RaceViewport = memo(function RaceViewport({
             }
           }
         }
+
+        // Crisp 2D DOM digit overlay locked over steering wheel OLED cards in T-CAM only
+        const wheelOverlayEl = tcamWheelOverlayRef.current;
+        if (wheelOverlayEl) {
+          const activeCamForWheel = tcamPreviewActiveRef.current
+            ? 'tcam'
+            : settingsRef.current.cameraMode;
+          const showWheelOverlay =
+            activeCamForWheel === 'tcam' &&
+            screenRef.current === 'racing' &&
+            !pausedRef.current &&
+            !rearViewActiveRef.current &&
+            !photoModeActiveRef.current &&
+            lastSizeW > 0 &&
+            lastSizeH > 0;
+
+          const pCarForWheel = racers[playerRacerIndex] || racers[0];
+          if (!showWheelOverlay || !pCarForWheel || !pCarForWheel.isPlayer) {
+            hideTcamWheelOverlay();
+          } else {
+            const swGroup = pCarForWheel.rig.steeringWheelGroup;
+            // Lower card row of wheelScreenGeo (PlaneGeometry 0.138 x 0.078 translated to y=0.018, z=0.0205)
+            _wheelCenterVec.set(0, 0.0115, 0.0205);
+            _wheelLeftVec.set(-0.069, 0.0115, 0.0205);
+            _wheelRightVec.set(0.069, 0.0115, 0.0205);
+            swGroup.localToWorld(_wheelCenterVec).project(camera);
+            swGroup.localToWorld(_wheelLeftVec).project(camera);
+            swGroup.localToWorld(_wheelRightVec).project(camera);
+
+            const cx = (_wheelCenterVec.x * 0.5 + 0.5) * lastSizeW;
+            const cy = (-_wheelCenterVec.y * 0.5 + 0.5) * lastSizeH;
+            const lx = (_wheelLeftVec.x * 0.5 + 0.5) * lastSizeW;
+            const ly = (-_wheelLeftVec.y * 0.5 + 0.5) * lastSizeH;
+            const rx = (_wheelRightVec.x * 0.5 + 0.5) * lastSizeW;
+            const ry = (-_wheelRightVec.y * 0.5 + 0.5) * lastSizeH;
+            const pxWidth = Math.hypot(rx - lx, ry - ly);
+
+            if (
+              _wheelCenterVec.z < -1 ||
+              _wheelCenterVec.z > 1 ||
+              pxWidth < 26 ||
+              pxWidth > lastSizeW * 0.45
+            ) {
+              hideTcamWheelOverlay();
+            } else {
+              const scale = pxWidth / 138;
+              const rotDeg = (Math.atan2(ry - ly, rx - lx) * 180) / Math.PI;
+              const wasHidden = !lastWheelOverlayVisible;
+
+              if (latestPlayerDashGear !== lastWheelOverlayGear) {
+                lastWheelOverlayGear = latestPlayerDashGear;
+                const gEl = tcamWheelGearRef.current;
+                if (gEl) gEl.textContent = latestPlayerDashGear <= 0 ? 'N' : String(latestPlayerDashGear);
+              }
+              if (latestPlayerDashKph !== lastWheelOverlayKph) {
+                lastWheelOverlayKph = latestPlayerDashKph;
+                const sEl = tcamWheelSpeedRef.current;
+                if (sEl) sEl.textContent = String(Math.max(0, latestPlayerDashKph));
+              }
+
+              if (
+                wasHidden ||
+                Math.abs(cx - lastWheelOverlayX) >= 0.25 ||
+                Math.abs(cy - lastWheelOverlayY) >= 0.25 ||
+                Math.abs(scale - lastWheelOverlayScale) >= 0.005 ||
+                Math.abs(rotDeg - lastWheelOverlayRot) >= 0.15
+              ) {
+                wheelOverlayEl.style.transform = `translate3d(${cx.toFixed(1)}px, ${cy.toFixed(1)}px, 0) translate(-50%, -50%) rotate(${rotDeg.toFixed(2)}deg) scale(${scale.toFixed(3)})`;
+                lastWheelOverlayX = cx;
+                lastWheelOverlayY = cy;
+                lastWheelOverlayScale = scale;
+                lastWheelOverlayRot = rotDeg;
+              }
+              if (wasHidden) {
+                wheelOverlayEl.style.opacity = '1';
+                lastWheelOverlayVisible = true;
+              }
+            }
+          }
+        }
           }
         }
       } catch (err) {
@@ -9044,6 +9156,7 @@ export const RaceViewport = memo(function RaceViewport({
     activeCleanup = () => {
       disposed = true;
       sceneReadyRef.current = false;
+      hideTcamWheelOverlay();
       clearPendingTimers();
       window.removeEventListener('resize', handleResize);
       container.removeEventListener('pointerdown', onPhotoPointerDown);
@@ -9187,6 +9300,30 @@ export const RaceViewport = memo(function RaceViewport({
         aria-hidden="true"
         className="pointer-events-none absolute inset-0 overflow-hidden z-[5]"
       >
+        <div
+          ref={tcamWheelOverlayRef}
+          className="absolute left-0 top-0 opacity-0 will-change-transform origin-center flex items-stretch gap-[4px] w-[138px] h-[52px] bg-[#05070b] px-[5px] py-[2px]"
+        >
+          <div className="flex items-center justify-center bg-[#0b0f17] border border-[#1e293b] w-[50px] shrink-0">
+            <span
+              ref={tcamWheelGearRef}
+              className="font-['Chakra_Petch',system-ui,sans-serif] text-[34px] font-black leading-none text-white tabular-nums"
+            >
+              1
+            </span>
+          </div>
+          <div className="flex flex-col items-center justify-center bg-[#0b0f17] border border-[#1e293b] flex-1 min-w-0">
+            <span
+              ref={tcamWheelSpeedRef}
+              className="font-['Chakra_Petch',system-ui,sans-serif] text-[24px] font-extrabold leading-none text-[#f8fafc] tabular-nums"
+            >
+              0
+            </span>
+            <span className="font-['Chakra_Petch',system-ui,sans-serif] text-[7.5px] font-bold leading-none tracking-[0.06em] text-[#38bdf8] mt-[3px]">
+              KM/H
+            </span>
+          </div>
+        </div>
         <ClosestAiLabelBadge ref={singleAiLabelElRef} handleRef={closestAiLabelHandleRef} />
       </div>
     </div>

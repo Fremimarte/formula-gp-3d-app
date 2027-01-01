@@ -461,6 +461,8 @@ export default function App() {
   const manualPitDoneMsRef = useRef<number | null>(null);
   const manualPitPhaseRef = useRef<'select' | 'changing' | 'done'>('select');
   const lastManualPitMsRef = useRef<number | null>(null);
+  const [pitStopToastMs, setPitStopToastMs] = useState<number | null>(null);
+  const pitStopToastTimerRef = useRef<number | null>(null);
   const raceStartingCompoundRef = useRef<TireCompoundId>(settings.tireCompound);
   const rearViewActiveRef = useRef(false);
   const rearViewPointerRef = useRef<number | null>(null);
@@ -794,7 +796,36 @@ export default function App() {
     manualPitControlRef.current?.reset();
   }, []);
 
+  const clearPitStopToast = useCallback(() => {
+    if (pitStopToastTimerRef.current !== null) {
+      window.clearTimeout(pitStopToastTimerRef.current);
+      pitStopToastTimerRef.current = null;
+    }
+    setPitStopToastMs(null);
+  }, []);
+
+  const showPitStopToast = useCallback((durationMs: number) => {
+    if (pitStopToastTimerRef.current !== null) {
+      window.clearTimeout(pitStopToastTimerRef.current);
+      pitStopToastTimerRef.current = null;
+    }
+    setPitStopToastMs(Math.max(0, Math.round(durationMs)));
+    pitStopToastTimerRef.current = window.setTimeout(() => {
+      pitStopToastTimerRef.current = null;
+      setPitStopToastMs(null);
+    }, 5000);
+  }, []);
+
+  useEffect(() => {
+    if (screen !== 'racing') {
+      clearPitStopToast();
+    }
+  }, [screen, clearPitStopToast]);
+
+  useEffect(() => clearPitStopToast, [clearPitStopToast]);
+
   const handleConfirmManualPit = useCallback(() => {
+    clearPitStopToast();
     const corners: PitTireCorner[] = ['fl', 'fr', 'rl', 'rr'];
     const first = corners[Math.floor(Math.random() * corners.length)];
     manualPitPhaseRef.current = 'changing';
@@ -805,7 +836,7 @@ export default function App() {
     setManualPitDoneMs(null);
     setManualPitActiveTire(first);
     setManualPitPhase('changing');
-  }, []);
+  }, [clearPitStopToast]);
 
   useEffect(() => {
     if (
@@ -852,6 +883,7 @@ export default function App() {
       setManualPitDoneMs(null);
       setManualPitActiveTire(null);
       setManualPitPhase('done');
+      showPitStopToast(finalMs);
       setTelemetry((prev) =>
         prev.pitState === 'servicing'
           ? {
@@ -869,7 +901,7 @@ export default function App() {
       setManualPitChanged(nextChanged);
       setManualPitActiveTire(nextRandom);
     }
-  }, [telemetry.pitTimerMs]);
+  }, [telemetry.pitTimerMs, showPitStopToast]);
 
   const handleSelectPitCompound = useCallback((compound: TireCompoundId) => {
     pendingPitCompoundRef.current = compound;
@@ -2305,6 +2337,7 @@ export default function App() {
   );
 
   const handleRestartRace = () => {
+    clearPitStopToast();
     const startCompound = raceStartingCompoundRef.current;
     pendingPitCompoundRef.current = startCompound;
     setPendingPitCompound(startCompound);
@@ -3240,6 +3273,7 @@ export default function App() {
                   manualPitChanged={manualPitChanged}
                   manualPitActiveTire={manualPitActiveTire}
                   manualPitDoneMs={manualPitDoneMs}
+                  pitStopToastMs={pitStopToastMs}
                   startLightsSyncRef={startLightsSyncRef}
                   t={t}
                   onSelectPitCompound={handleSelectPitCompound}

@@ -55,10 +55,6 @@ export function setCarTextureAnisotropy(maxAnisotropy: number): void {
   const clamped = Math.max(1, Math.min(16, Math.round(maxAnisotropy || 1)));
   if (clamped === carTextureAnisotropy) return;
   carTextureAnisotropy = clamped;
-  if (sharedIdleDashTex && sharedIdleDashTex.anisotropy !== clamped) {
-    sharedIdleDashTex.anisotropy = clamped;
-    sharedIdleDashTex.needsUpdate = true;
-  }
   sharedNumberTextures.forEach((entry) => {
     if (entry.texture.anisotropy !== clamped) {
       entry.texture.anisotropy = clamped;
@@ -67,29 +63,28 @@ export function setCarTextureAnisotropy(maxAnisotropy: number): void {
   });
 }
 
-let cachedDashScale: number | null = null;
-function getDashScale(): number {
-  if (cachedDashScale !== null) return cachedDashScale;
-  // Crisp 768x432 steering wheel OLED display on Android APK & desktop (single texture per player car)
-  cachedDashScale = 3;
-  return cachedDashScale;
-}
-
 let sharedBaseDashCanvas: HTMLCanvasElement | null = null;
 let sharedIdleDashTex: THREE.CanvasTexture | null = null;
+
+function configureWheelDashTexture(tex: THREE.CanvasTexture): void {
+  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.wrapS = THREE.ClampToEdgeWrapping;
+  tex.wrapT = THREE.ClampToEdgeWrapping;
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.generateMipmaps = false;
+  tex.anisotropy = 1;
+}
 
 function getSharedBaseDashCanvas(): HTMLCanvasElement | null {
   if (sharedBaseDashCanvas) return sharedBaseDashCanvas;
   if (typeof document === 'undefined') return null;
-  const scale = getDashScale();
   const canvas = document.createElement('canvas');
-  canvas.width = Math.round(DASH_W * scale);
-  canvas.height = Math.round(DASH_H * scale);
+  canvas.width = DASH_W;
+  canvas.height = DASH_H;
   const ctx = canvas.getContext('2d');
   if (!ctx) return null;
-  ctx.setTransform(scale, 0, 0, scale, 0, 0);
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
 
   // Deep black OLED screen background
   ctx.fillStyle = '#05070b';
@@ -142,10 +137,7 @@ function drawWheelDashboard(
   rpmBucket: number,
   shiftFlashOff = false
 ): void {
-  const scale = getDashScale();
-  ctx.setTransform(scale, 0, 0, scale, 0, 0);
-  ctx.imageSmoothingEnabled = true;
-  ctx.imageSmoothingQuality = 'high';
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
 
   const baseCanvas = getSharedBaseDashCanvas();
   if (baseCanvas) {
@@ -197,19 +189,14 @@ function drawWheelDashboard(
 function getSharedIdleDashTexture(): THREE.CanvasTexture | null {
   if (sharedIdleDashTex) return sharedIdleDashTex;
   if (typeof document === 'undefined') return null;
-  const scale = getDashScale();
   const canvas = document.createElement('canvas');
-  canvas.width = Math.round(DASH_W * scale);
-  canvas.height = Math.round(DASH_H * scale);
+  canvas.width = DASH_W;
+  canvas.height = DASH_H;
   const ctx = canvas.getContext('2d');
   if (!ctx) return null;
   drawWheelDashboard(ctx, 0, 0, 1, false);
   const tex = new THREE.CanvasTexture(canvas);
-  tex.colorSpace = THREE.SRGBColorSpace;
-  tex.minFilter = THREE.LinearMipmapLinearFilter;
-  tex.magFilter = THREE.LinearFilter;
-  tex.generateMipmaps = true;
-  tex.anisotropy = carTextureAnisotropy;
+  configureWheelDashTexture(tex);
   sharedIdleDashTex = tex;
   return tex;
 }
@@ -287,14 +274,6 @@ function getSharedNumberTexture(rawNumber: number): THREE.CanvasTexture | null {
 
 export function markSharedCarTexturesDirty(): void {
   if (sharedIdleDashTex) {
-    const img = sharedIdleDashTex.image as HTMLCanvasElement | undefined;
-    if (img && (img.width <= 0 || img.height <= 0)) {
-      const scale = getDashScale();
-      img.width = Math.round(DASH_W * scale);
-      img.height = Math.round(DASH_H * scale);
-      const ctx = img.getContext('2d');
-      if (ctx) drawWheelDashboard(ctx, 0, 0, 1, false);
-    }
     sharedIdleDashTex.needsUpdate = true;
   }
   sharedNumberTextures.forEach((entry, num) => {
@@ -2463,19 +2442,14 @@ if (uHasLivery > 0.5 && vLiveryMask > 0.5) {
   const ensureLiveDashboard = (): boolean => {
     if (liveDashCtx && liveDashTex && ownScreenMat) return true;
     if (typeof document === 'undefined') return false;
-    const scale = getDashScale();
     liveDashCanvas = document.createElement('canvas');
-    liveDashCanvas.width = Math.round(DASH_W * scale);
-    liveDashCanvas.height = Math.round(DASH_H * scale);
+    liveDashCanvas.width = DASH_W;
+    liveDashCanvas.height = DASH_H;
     liveDashCtx = liveDashCanvas.getContext('2d');
     if (!liveDashCtx) return false;
     drawWheelDashboard(liveDashCtx, 1, 0, 1, false);
     liveDashTex = new THREE.CanvasTexture(liveDashCanvas);
-    liveDashTex.colorSpace = THREE.SRGBColorSpace;
-    liveDashTex.minFilter = THREE.LinearMipmapLinearFilter;
-    liveDashTex.magFilter = THREE.LinearFilter;
-    liveDashTex.generateMipmaps = true;
-    liveDashTex.anisotropy = carTextureAnisotropy;
+    configureWheelDashTexture(liveDashTex);
     ownScreenMat = new THREE.MeshBasicMaterial({
       color: 0xffffff,
       map: liveDashTex,
@@ -2775,8 +2749,6 @@ if (uHasLivery > 0.5 && vLiveryMask > 0.5) {
   let drsOpenAmount = 0;
   let lastDashGear = -1;
   let lastDashSpeed = -1;
-  let lastDashRpmBucket = -1;
-  let lastDashShiftFlash = -1;
   let lastDashUpdateMs = -1000;
 
   // Freeze local matrices on static internal car parts (parent world matrices still propagate normally)
@@ -3003,28 +2975,19 @@ if (uHasLivery > 0.5 && vLiveryMask > 0.5) {
         wheelScreen.material = ownScreenMat;
       }
       const clampedKph = Math.max(0, Math.round(speedKph));
+      if (gear === lastDashGear && clampedKph === lastDashSpeed) {
+        return;
+      }
+      const nowMs = performance.now();
+      if (lastDashUpdateMs > 0 && nowMs - lastDashUpdateMs < 80) {
+        return;
+      }
       const rpmNorm = THREE.MathUtils.clamp((rpm - 3800) / 8900, 0, 1);
       const rpmBucket = Math.round(rpmNorm * DASH_LED_COUNT);
-      const nowMs = performance.now();
-      const isShiftZone = rpmBucket > DASH_RED_END;
-      const shiftFlash = isShiftZone ? Math.floor(nowMs / 110) % 2 : 0;
-      if (
-        gear === lastDashGear &&
-        clampedKph === lastDashSpeed &&
-        rpmBucket === lastDashRpmBucket &&
-        shiftFlash === lastDashShiftFlash
-      ) {
-        return;
-      }
-      if (gear === lastDashGear && nowMs - lastDashUpdateMs < 95) {
-        return;
-      }
       lastDashUpdateMs = nowMs;
       lastDashGear = gear;
       lastDashSpeed = clampedKph;
-      lastDashRpmBucket = rpmBucket;
-      lastDashShiftFlash = shiftFlash;
-      drawWheelDashboard(liveDashCtx, gear, clampedKph, rpmBucket, shiftFlash === 1);
+      drawWheelDashboard(liveDashCtx, gear, clampedKph, rpmBucket, false);
       liveDashTex.needsUpdate = true;
     },
     setCastShadow(enabled: boolean) {

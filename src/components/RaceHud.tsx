@@ -34,6 +34,7 @@ interface RaceHudProps {
   manualPitChanged?: PitTireCorner[];
   manualPitActiveTire?: PitTireCorner | null;
   manualPitDoneMs?: number | null;
+  pitStopToastMs?: number | null;
   startLightsSyncRef?: React.MutableRefObject<StartLightsSyncTarget | null>;
   t: TranslationDict;
   onSelectPitCompound: (compound: TireCompoundId) => void;
@@ -101,6 +102,7 @@ export const RaceHud = memo(function RaceHud({
   manualPitChanged = [],
   manualPitActiveTire = null,
   manualPitDoneMs = null,
+  pitStopToastMs = null,
   t,
   onSelectPitCompound,
   onConfirmManualPit,
@@ -646,6 +648,16 @@ export const RaceHud = memo(function RaceHud({
                     </div>
                   </div>
                 )}
+              </div>
+            )}
+
+          {telemetry.phase === 'racing' &&
+            telemetry.pitState !== 'servicing' &&
+            pitStopToastMs !== null && (
+              <div className="pointer-events-none select-none mt-1 flex items-center gap-1.5 px-3 py-1 rounded-md bg-emerald-500/95 border border-emerald-200/70 text-slate-950 font-display tabular-nums text-[11px] sm:text-xs font-black tracking-wider uppercase shadow-lg">
+                <span className="whitespace-nowrap">
+                  {`${t.pitServicing} · ${(pitStopToastMs / 1000).toFixed(1)}S`}
+                </span>
               </div>
             )}
 
