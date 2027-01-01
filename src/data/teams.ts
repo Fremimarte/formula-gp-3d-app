@@ -1234,6 +1234,7 @@ export function isTeamAtDefaultLivery(team: TeamConfig, defaultTeam: TeamConfig)
 
 const TEAMS_STORAGE_KEY = 'apex_formula_gp_teams_v1';
 const SELECTED_TEAM_STORAGE_KEY = 'apex_formula_gp_selected_team_v2';
+const SELECTED_DRIVER_STORAGE_KEY = 'apex_formula_gp_selected_driver_v1';
 const LIVERY_SEED_STORAGE_KEY = 'apex_formula_gp_livery_seed_v1';
 const CURRENT_LIVERY_SEED_VERSION = '2';
 
@@ -1520,6 +1521,24 @@ export function loadSelectedTeamIndex(): number {
 export function saveSelectedTeamIndex(index: number): void {
   try {
     localStorage.setItem(SELECTED_TEAM_STORAGE_KEY, String(index));
+  } catch {
+    // Ignore storage quota errors
+  }
+}
+
+export function loadSelectedDriverIndex(): 0 | 1 {
+  try {
+    const raw = localStorage.getItem(SELECTED_DRIVER_STORAGE_KEY);
+    if (raw === '1') return 1;
+    return 0;
+  } catch {
+    return 0;
+  }
+}
+
+export function saveSelectedDriverIndex(index: 0 | 1): void {
+  try {
+    localStorage.setItem(SELECTED_DRIVER_STORAGE_KEY, index === 1 ? '1' : '0');
   } catch {
     // Ignore storage quota errors
   }

@@ -115,10 +115,12 @@ import {
   getDefaultLiveryLayers,
   isLockedNoseTipLayer,
   loadSavedTeams,
+  loadSelectedDriverIndex,
   loadSelectedTeamIndex,
   resetTeamsInStorage,
   sanitizeHelmetColor,
   sanitizeLiveryLayers,
+  saveSelectedDriverIndex,
   saveSelectedTeamIndex,
   saveTeamsToStorage,
 } from './data/teams';
@@ -206,7 +208,28 @@ export default function App() {
   const [selectedTeamIndex, setSelectedTeamIndex] = useState<number>(() =>
     loadSelectedTeamIndex()
   );
-  const [selectedDriverIndex, setSelectedDriverIndex] = useState<0 | 1>(0);
+  const [selectedDriverIndex, setSelectedDriverIndex] = useState<0 | 1>(() =>
+    loadSelectedDriverIndex()
+  );
+  const selectedDriverIdxRef = useRef<0 | 1>(selectedDriverIndex);
+  selectedDriverIdxRef.current = selectedDriverIndex;
+  const handleSelectDriverIndex = useCallback((idx: 0 | 1) => {
+    const safeIdx: 0 | 1 = idx === 1 ? 1 : 0;
+    selectedDriverIdxRef.current = safeIdx;
+    setSelectedDriverIndex(safeIdx);
+    saveSelectedDriverIndex(safeIdx);
+  }, []);
+  const handleToggleDriverIndex = useCallback(() => {
+    setSelectedDriverIndex((prev) => {
+      const next: 0 | 1 = prev === 0 ? 1 : 0;
+      selectedDriverIdxRef.current = next;
+      saveSelectedDriverIndex(next);
+      return next;
+    });
+  }, []);
+  const [lanRaceTeamIdx, setLanRaceTeamIdx] = useState<number | null>(null);
+  const lanRaceTeamIdxRef = useRef<number | null>(null);
+  lanRaceTeamIdxRef.current = lanRaceTeamIdx;
   const [totalLaps, setTotalLaps] = useState<LapCount>(() => loadSavedLaps());
   const handleChangeTotalLaps = useCallback((laps: LapCount) => {
     setTotalLaps(laps);
@@ -571,8 +594,11 @@ export default function App() {
     : activeRaceMode === 'career'
       ? careerTeams
       : teams;
-  const effectiveRaceTeamIdx =
-    !isLanRaceActive && activeRaceMode === 'career' ? activeCareerTeamIdx : selectedTeamIndex;
+  const effectiveRaceTeamIdx = isLanRaceActive
+    ? lanRaceTeamIdx ?? selectedTeamIndex
+    : activeRaceMode === 'career'
+      ? activeCareerTeamIdx
+      : selectedTeamIndex;
   const effectiveRaceDriverIdx: 0 | 1 =
     !isLanRaceActive && activeRaceMode === 'career' ? career.driverIndex : selectedDriverIndex;
 
@@ -918,7 +944,7 @@ export default function App() {
       setSelectedTeamIndex(nextTeamIdx);
       saveSelectedTeamIndex(nextTeamIdx);
     }
-    setSelectedDriverIndex(nextDriverIdx);
+    handleSelectDriverIndex(nextDriverIdx);
   };
 
   const handleUpdateTeamName = (teamIdx: number, name: string) => {
@@ -1700,13 +1726,13 @@ export default function App() {
     setShowSetupModal(false);
     setShowSettingsModal(false);
 
-    if (mode !== 'career') {
+    if (mode !== 'career' && !isLanRaceActiveRef.current) {
       if (typeof overrideTeamIdx === 'number') {
         setSelectedTeamIndex(overrideTeamIdx);
         saveSelectedTeamIndex(overrideTeamIdx);
       }
       if (typeof overrideDriverIdx === 'number') {
-        setSelectedDriverIndex(overrideDriverIdx);
+        handleSelectDriverIndex(overrideDriverIdx);
       }
     }
 
@@ -2355,7 +2381,10 @@ export default function App() {
     if (returningFromRaceRef.current || screenRef.current === 'garage') return;
     returningFromRaceRef.current = true;
     setPaused(false);
+    isLanRaceActiveRef.current = false;
     setIsLanRaceActive(false);
+    lanRaceTeamIdxRef.current = null;
+    setLanRaceTeamIdx(null);
     raceAudio.setRaceActive(false);
     raceSceneReadyRef.current = false;
     setRaceSceneReady(false);
@@ -2376,6 +2405,9 @@ export default function App() {
     if (localPlayer?.compound) {
       updateSettings({ tireCompound: localPlayer.compound });
     }
+    setLanRaceTeamIdx(teamIdx);
+    lanRaceTeamIdxRef.current = teamIdx;
+    isLanRaceActiveRef.current = true;
     setIsLanRaceActive(true);
     setPendingRaceConfig(null);
     launchSession(
@@ -2385,7 +2417,7 @@ export default function App() {
       roomSnapshot.config.totalLaps,
       roomSnapshot.config.weatherMode,
       teamIdx,
-      0
+      selectedDriverIdxRef.current
     );
   };
 
@@ -2739,7 +2771,7 @@ export default function App() {
 
                     <button
                       type="button"
-                      onClick={() => setSelectedDriverIndex((prev) => (prev === 0 ? 1 : 0))}
+                      onClick={handleToggleDriverIndex}
                       title={selectedDriverIndex === 0 ? t.driver2Label : t.driver1Label}
                       aria-label={selectedDriverIndex === 0 ? t.driver2Label : t.driver1Label}
                       className="inline-flex items-center gap-1.5 font-display text-xs sm:text-sm font-black tracking-tight text-white tabular-nums whitespace-nowrap shrink-0 px-1.5 py-0.5 rounded bg-white/8 hover:bg-white/16 border border-white/10 transition-colors"
@@ -2875,7 +2907,7 @@ export default function App() {
                 t={t}
                 onBack={handleCloseMenuTab}
                 onSelectTeamDelta={handleSelectTeam}
-                onSelectDriverIndex={setSelectedDriverIndex}
+                onSelectDriverIndex={handleSelectDriverIndex}
                 onUpdateTeamName={handleUpdateTeamName}
                 onUpdateTeamFlag={handleUpdateTeamFlag}
                 onUpdateTeamColor={handleUpdateTeamColor}
